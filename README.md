@@ -8,7 +8,7 @@ A macOS menu bar app that uses an iPad as the Mac's display in three situations.
 |---|---|---|
 | Desk Sidecar | The Mac has a display attached | Does nothing; use the system's Sidecar as usual |
 | Portable Sidecar | No display is attached | Connects Sidecar to the iPad after login, making it the only display |
-| Remote connection | The iPad connects through NetEase UU Remote | Turning on "使用 iPad 单屏显示" disables the physical displays and keeps one virtual display matching the iPad's size; 30 seconds after UU disconnects, the displays are restored and the Mac is locked |
+| Virtual single screen | Whenever only one virtual display is needed | Turning on "虚拟单屏显示" disables the physical displays and keeps one virtual display matching the selected size; turning it off restores the original display layout |
 
 Built on macOS private frameworks (SidecarCore, CGVirtualDisplay), with no third-party dependencies.
 
@@ -47,26 +47,25 @@ A short introduction appears on first launch; its last page can turn on "登录�
 
 - The top section lists the connections currently established
 - The Sidecar section lists nearby iPads; click one to connect or disconnect
-- While a remote connection is active, a switch turns "使用 iPad 单屏显示" on or off
+- The "虚拟单屏显示" switch is always available under the virtual display section
 - "设置…" opens the settings window
 
 **Settings window**
 
 - Sidecar: nearby iPads with their status and connect/disconnect buttons, the result of the last connection attempt (a notification appears after 3 consecutive failures), the "connect automatically when no display is attached" switch, and notes on wireless Sidecar and headless startup
-- Remote connection: UU status; choose the screen size of the virtual display, then turn on "使用 iPad 单屏显示". The status reads "无法检测" (cannot detect) when UU is not running and its session log is missing
+- Virtual single screen: choose or customize the virtual display size, then turn "虚拟单屏显示" on or off at any time, independently of remote-control software
 - General: Launch at Login, the introduction, and a button that opens the log in Console
 
 ## Before you start
 
 - Sidecar requires the Mac and iPad to use the same Apple Account. Wireless Sidecar needs Wi-Fi, Bluetooth and Handoff turned on but no internet, and the iPad's Personal Hotspot must be off; a USB-C cable works for a wired connection
 - Portable Sidecar requires the Mac to log in automatically, which is unavailable while FileVault is on
-- Turn off UU's "lock after remote session ends" option; SideLinker locks the Mac after restoring the displays
 
 ## Emergency restore and log
 
 - While single-screen mode is on, press ⌃⌥⌘R at the Mac to restore the physical displays without looking at the screen
 - If a display is unplugged during single-screen mode, its position and resolution are kept for 24 hours and applied when it is plugged back in
-- The log at `~/Library/Logs/SideLinker.log` records UU connections, single-screen changes, locking and display configuration errors; open it in Console
+- The log at `~/Library/Logs/SideLinker.log` records single-screen changes and display configuration errors; open it in Console
 
 ## Command line
 

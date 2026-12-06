@@ -35,55 +35,30 @@ default:
     NSApplication.shared.run()
 }
 
-/// 会话判定、远程单屏判定的自检
+/// 虚拟单屏恢复判定的自检
 func selftest() -> Int32 {
     var failures = 0
     func check(_ ok: Bool, _ what: String) {
         if !ok { failures += 1; print("✗ \(what)") }
     }
-    let t0 = Date()
-    check(UUWatcher.sessionActive(modified: t0 - 5, now: t0), "串流日志刚写过，会话中")
-    check(!UUWatcher.sessionActive(modified: t0 - 20, now: t0), "串流日志 20 秒没写，已断开")
-    check(!UUWatcher.sessionActive(modified: nil, now: t0), "没有串流日志，已断开")
-    check(UUWatcher.connected(overlaySeen: t0 - 2, logOnlySince: nil, now: t0), "覆盖窗口 2 秒前还在，连着")
-    check(!UUWatcher.connected(overlaySeen: t0 - 4, logOnlySince: nil, now: t0), "覆盖窗口消失 4 秒，已断开")
-    check(!UUWatcher.connected(overlaySeen: .distantPast, logOnlySince: t0 - 10, now: t0), "只有日志在写 10 秒，可能刚断开")
-    check(UUWatcher.connected(overlaySeen: .distantPast, logOnlySince: t0 - 20, now: t0), "只有日志在写 20 秒，覆盖窗口失效，按日志算连着")
+
+    check(VirtualSingleScreenPolicy.shouldEnter(enabled: true, hasScreen: true, needsReapply: true), "恢复途中重新开启且被锁屏打断，解锁后重新应用单屏")
+    check(!VirtualSingleScreenPolicy.shouldEnter(enabled: true, hasScreen: true, needsReapply: false), "已对齐的单屏不重复创建")
+    check(Displays.shouldDeferRestore(savedIDs: [1, 2], onlineIDs: [1], isLocked: true), "锁屏时部分显示器未上线，延迟完整恢复")
+    check(!Displays.shouldDeferRestore(savedIDs: [1, 2], onlineIDs: [1, 2], isLocked: true), "全部显示器上线后可以恢复")
+    check(!Displays.shouldDeferRestore(savedIDs: [1, 2], onlineIDs: [1], isLocked: false), "未锁屏时允许处理已拔掉的显示器")
 
     let t = Date()
-    var gate = RemoteGate(grace: 30)
-    check(!gate.update(session: true, now: t) && !gate.active, "UU 连入不会自动进入")
-    gate.enter()
-    check(!gate.update(session: true, now: t + 1), "会话中保持")
-    check(!gate.update(session: false, now: t + 2), "刚断开不退出")
-    check(!gate.update(session: true, now: t + 24), "宽限期内重连保持")
-    check(!gate.update(session: false, now: t + 40), "再次断开重新计时")
-    check(!gate.update(session: false, now: t + 69), "未满 30 秒不退出")
-    check(gate.update(session: false, now: t + 70) && !gate.active, "断开满 30 秒退出")
-    gate.enter()
-    check(!gate.update(session: false, now: t + 200), "没有会话时进入，开始计时")
-    check(gate.update(session: false, now: t + 230), "没有会话时进入，30 秒后退出")
+    let row = [1, 0, 0, 73]
+    var guardState = PostRestoreGuard(rows: [row], now: t)
+    check(guardState.evaluate(locked: true, hasMismatch: false, now: t) == .wait, "锁屏时等待恢复核对")
+    check(guardState.evaluate(locked: false, hasMismatch: true, now: t + 1) == .reapply, "分辨率偏移时重新还原")
+    check(guardState.evaluate(locked: false, hasMismatch: true, now: t + 2) == .wait, "单次保护不重复还原")
+    check(guardState.evaluate(locked: false, hasMismatch: false, now: t + 4) == .wait, "保护窗口内继续观察")
+    check(guardState.evaluate(locked: false, hasMismatch: false, now: t + 7) == .clear, "保护窗口结束后清理")
 
-    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("sidelinker-selftest-\(getpid())")
-    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-    defer { try? FileManager.default.removeItem(at: dir) }
-    let slog = dir.appendingPathComponent("streamer_log_controlled.slog")
-    var overlay = false
-    var server = false
-    let watcher = UUWatcher(streamerLog: slog, overlayPresent: { overlay }, serverRunning: { server })
-    watcher.start(interval: 3600)
-    watcher.poll()
-    check(!watcher.connected && !watcher.detectable, "UU 没运行、没有串流日志时无法检测")
-    server = true
-    watcher.poll()
-    check(!watcher.connected && watcher.detectable, "UU 在运行时可以检测")
-    overlay = true
-    watcher.poll()
-    check(watcher.connected, "出现覆盖窗口识别为已连接")
-    overlay = false
-    try? Data([1]).write(to: slog)
-    watcher.poll()
-    check(watcher.connected, "覆盖窗口刚消失，仍算连着")
+    var emptyGuard = PostRestoreGuard(rows: [], now: t)
+    check(emptyGuard.evaluate(locked: false, hasMismatch: false, now: t) == .clear, "没有布局记录时直接清理")
 
     print(failures == 0 ? "selftest 全部通过" : "selftest 失败 \(failures) 项")
     return failures == 0 ? 0 : 1

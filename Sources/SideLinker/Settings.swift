@@ -1,24 +1,71 @@
 import SwiftUI
 
-/// 常见 iPad 的横屏像素尺寸。UU 不提供连入设备的屏幕信息，由用户选择
-struct ScreenSize: Hashable, Identifiable {
+/// 虚拟单屏可用的屏幕尺寸（内置常见设备预设 + 用户自定义），由用户按目标设备选择
+struct ScreenSize: Codable, Hashable, Identifiable {
+    let id: String
     let name: String
     let width: Int
     let height: Int
-    var id: String { "\(width)x\(height)" }
+    var isCustom: Bool = false
+
+    init(id: String? = nil, name: String, width: Int, height: Int, isCustom: Bool = false) {
+        self.id = id ?? "\(width)x\(height)"
+        self.name = name
+        self.width = width
+        self.height = height
+        self.isCustom = isCustom
+    }
+
     var text: String { "\(width) × \(height)" }
-    var summary: String { "\(name) · \(text)" } // 对应的 iPad 和分辨率
+    var summary: String { "\(name) · \(text)" } // 备注名和分辨率
+
+    static let minDimension = 640
+    static let maxDimension = 7680
 
     static let all = [
         ScreenSize(name: "iPad Pro 13 英寸", width: 2752, height: 2064),
         ScreenSize(name: "iPad Pro 12.9 英寸 / iPad Air 13 英寸", width: 2732, height: 2048),
+        ScreenSize(name: "iPhone Duo（展开内屏）", width: 2670, height: 1878),
         ScreenSize(name: "iPad Pro 11 英寸", width: 2420, height: 1668),
         ScreenSize(name: "iPad Pro 11 英寸", width: 2388, height: 1668),
         ScreenSize(name: "iPad Air 11 英寸 / iPad 10.9 英寸", width: 2360, height: 1640),
+        ScreenSize(name: "iPad mini 8.5 英寸", width: 2316, height: 1512),
         ScreenSize(name: "iPad mini 8.3 英寸", width: 2266, height: 1488),
     ]
     static let standard = all[0]
-    static func from(id: String?) -> ScreenSize { all.first { $0.id == id } ?? standard }
+
+    static func from(id: String?, custom: [ScreenSize] = []) -> ScreenSize {
+        (all + custom).first { $0.id == id } ?? standard
+    }
+
+    enum ValidationError: LocalizedError, Equatable {
+        case notInteger, outOfRange, oddDimension
+        var errorDescription: String? {
+            switch self {
+            case .notInteger: "请输入有效的整数像素宽高"
+            case .outOfRange: "宽度和高度需在 \(minDimension)–\(maxDimension) 像素之间"
+            case .oddDimension: "宽度和高度需为偶数，以支持 HiDPI 缩放"
+            }
+        }
+    }
+
+    /// 校验手动输入的分辨率：需为 640–7680 之间的偶数，以保证 HiDPI (2x) 虚拟屏正常创建
+    static func validateCustom(name: String, widthText: String, heightText: String) -> Result<ScreenSize, ValidationError> {
+        let trimmedW = widthText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedH = heightText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let width = Int(trimmedW), let height = Int(trimmedH) else {
+            return .failure(.notInteger)
+        }
+        guard (minDimension...maxDimension).contains(width), (minDimension...maxDimension).contains(height) else {
+            return .failure(.outOfRange)
+        }
+        guard width.isMultiple(of: 2), height.isMultiple(of: 2) else {
+            return .failure(.oddDimension)
+        }
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalName = trimmedName.isEmpty ? "自定义" : trimmedName
+        return .success(ScreenSize(id: "custom-\(UUID().uuidString)", name: finalName, width: width, height: height, isCustom: true))
+    }
 }
 
 /// 设置窗口显示的状态快照和操作。逻辑在 AppDelegate，状态变化时由它写入
@@ -39,24 +86,26 @@ final class SettingsModel: ObservableObject {
 
     @Published var sidecarAttempt: Attempt?
     @Published var sidecarBusy = false // 正在连接或断开，或单屏显示中：随航按钮不可用
-    @Published var uuConnected = false
-    @Published var uuDetectable = true
     @Published var remoteActive = false
-    @Published var activeSize: ScreenSize? // 使用 iPad 单屏显示时虚拟屏的尺寸
+    @Published var activeSize: ScreenSize? // 开启虚拟单屏显示时虚拟屏的尺寸
     @Published var busy = false
     @Published var screenSize = ScreenSize.standard
+    @Published var customScreenSizes: [ScreenSize] = []
     @Published var launchAtLogin = false
+    @Published var restoreShortcutAvailable = true
 
     var setAutoConnect: (Bool) -> Void = { _ in }
     var toggleRemote: () -> Void = {}
     var toggleSidecar: (String) -> Void = { _ in }
     var setScreenSize: (ScreenSize) -> Void = { _ in }
+    var addCustomScreenSize: (ScreenSize) -> Void = { _ in }
+    var removeCustomScreenSize: (String) -> Void = { _ in }
     var setLaunchAtLogin: (Bool) -> Void = { _ in }
     var showTour: () -> Void = {}
 }
 
 private enum Pane: String, CaseIterable, Identifiable {
-    case sidecar = "随航", remote = "远程连接", general = "通用"
+    case sidecar = "随航", remote = "虚拟单屏", general = "通用"
     var id: Self { self }
     var symbol: String {
         switch self {
@@ -83,6 +132,7 @@ struct SettingsView: View {
     }() ?? .sidecar
     @State private var showWirelessTips = false // 两组使用须知默认折叠
     @State private var showBootTips = false
+    @State private var showCustomSizeSheet = false
 
     var body: some View {
         // 不用 NavigationSplitView：放在 AppKit 窗口里时，侧栏和标题栏的分隔线会错位
@@ -115,6 +165,11 @@ struct SettingsView: View {
         }
         .ignoresSafeArea()
         .frame(minWidth: 640, minHeight: 440)
+        .sheet(isPresented: $showCustomSizeSheet) {
+            CustomSizeSheet { size in
+                model.addCustomScreenSize(size)
+            }
+        }
     }
 
     // MARK: 随航
@@ -178,32 +233,61 @@ struct SettingsView: View {
         }
     }
 
-    // MARK: 远程连接
+    // MARK: 虚拟单屏
 
     @ViewBuilder private var remote: some View {
         Section {
-            paneHeader(.remote, "用 iPad 通过网易 UU 远程控制 Mac 时，以一块与 iPad 尺寸相同的虚拟显示器作为唯一屏幕") {
-                status(model.uuConnected, on: "UU 已连接", off: model.uuDetectable ? "UU 未连接" : "无法检测 UU")
+            paneHeader(.remote, "随时创建匹配目标设备尺寸的虚拟显示器并设为主屏，关闭后恢复原显示布局") {
+                status(model.remoteActive, on: "已开启", off: "已关闭")
             }
         }
-        // 先选屏幕尺寸，再开启单屏；开启期间尺寸不可修改
+        // 先选屏幕尺寸，再开启；开启期间尺寸不可修改
         Section {
-            Picker("屏幕尺寸", selection: Binding(get: { model.screenSize }, set: model.setScreenSize)) {
-                ForEach(ScreenSize.all) { size in
-                    Text("\(size.name)　\(size.text)").tag(size)
+            LabeledContent("屏幕尺寸") {
+                HStack(spacing: 6) {
+                    Picker("屏幕尺寸", selection: Binding(get: { model.screenSize }, set: model.setScreenSize)) {
+                        ForEach(ScreenSize.all) { size in
+                            Text("\(size.name)　\(size.text)").tag(size)
+                        }
+                        if !model.customScreenSizes.isEmpty {
+                            Divider()
+                            ForEach(model.customScreenSizes) { size in
+                                Text("\(size.name)　\(size.text)").tag(size)
+                            }
+                        }
+                    }
+                    .labelsHidden()
+                    .disabled(model.remoteActive || model.busy)
+
+                    Button {
+                        showCustomSizeSheet = true
+                    } label: {
+                        Image(systemName: "plus")
+                    }
+                    .help("添加自定义分辨率")
+                    .disabled(model.remoteActive || model.busy)
+
+                    if model.screenSize.isCustom {
+                        Button(role: .destructive) {
+                            model.removeCustomScreenSize(model.screenSize.id)
+                        } label: {
+                            Image(systemName: "trash")
+                        }
+                        .help("删除当前自定义分辨率")
+                        .disabled(model.remoteActive || model.busy)
+                    }
                 }
             }
-            .disabled(model.remoteActive)
             Toggle(isOn: Binding(get: { model.remoteActive }, set: { _ in model.toggleRemote() })) {
-                Text("使用 iPad 单屏显示")
+                Text("虚拟单屏显示")
                 Text(model.activeSize.map { "已开启：\($0.summary)" }
-                     ?? "停用其他显示器，仅保留一块 \(model.screenSize.text) 的虚拟显示器")
+                     ?? "停用物理显示器，仅保留一块 \(model.screenSize.text) 的虚拟显示器")
             }
-            .disabled(model.busy || !(model.uuConnected || model.remoteActive))
         } footer: {
-            Text(model.uuConnected || model.remoteActive
-                 ? "单屏开启期间，在 Mac 前按 \(AppDelegate.restoreShortcut) 可立即恢复物理显示器。UU 断开 30 秒后自动恢复并锁屏。"
-                 : "UU 连接后才能开启。单屏开启期间，在 Mac 前按 \(AppDelegate.restoreShortcut) 可立即恢复物理显示器。")
+            let shortcutHint = model.restoreShortcutAvailable
+                ? "开启期间在 Mac 前按 \(AppDelegate.restoreShortcut) 可立即恢复物理显示器。"
+                : "紧急恢复快捷键 \(AppDelegate.restoreShortcut) 已被其他应用占用，开启期间请从菜单或设置关闭。"
+            Text("无需连接特定远程控制工具，可随时开启或关闭。\(shortcutHint)")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -318,5 +402,68 @@ struct SettingsView: View {
 
     private func binding(_ key: KeyPath<SettingsModel, Bool>, _ set: @escaping (Bool) -> Void) -> Binding<Bool> {
         Binding(get: { model[keyPath: key] }, set: set)
+    }
+}
+
+private struct CustomSizeSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let onAdd: (ScreenSize) -> Void
+
+    @State private var name = ""
+    @State private var widthText = ""
+    @State private var heightText = ""
+    @State private var errorMessage: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("添加自定义分辨率")
+                .font(.headline)
+
+            Grid(alignment: .trailing, horizontalSpacing: 12, verticalSpacing: 10) {
+                GridRow {
+                    Text("备注名")
+                        .foregroundStyle(.secondary)
+                    TextField("", text: $name, prompt: Text("选填，如：便携屏、公司显示器"))
+                        .textFieldStyle(.roundedBorder)
+                }
+                GridRow {
+                    Text("宽度")
+                        .foregroundStyle(.secondary)
+                    TextField("", text: $widthText, prompt: Text("像素，如：2560"))
+                        .textFieldStyle(.roundedBorder)
+                }
+                GridRow {
+                    Text("高度")
+                        .foregroundStyle(.secondary)
+                    TextField("", text: $heightText, prompt: Text("像素，如：1600"))
+                        .textFieldStyle(.roundedBorder)
+                }
+            }
+
+            Text(errorMessage ?? "请输入 \(ScreenSize.minDimension)–\(ScreenSize.maxDimension) 之间的偶数像素宽高，以支持 HiDPI 缩放。")
+                .font(.footnote)
+                .foregroundStyle(errorMessage == nil ? Color.secondary : Color.red)
+                .padding(.horizontal, 4)
+
+            HStack {
+                Spacer()
+                Button("取消") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button("添加并使用") { submit() }
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 380)
+    }
+
+    private func submit() {
+        switch ScreenSize.validateCustom(name: name, widthText: widthText, heightText: heightText) {
+        case .success(let size):
+            onAdd(size)
+            dismiss()
+        case .failure(let error):
+            errorMessage = error.errorDescription
+        }
     }
 }

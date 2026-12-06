@@ -4,18 +4,21 @@ import SwiftUI
 import ServiceManagement
 import UserNotifications
 
-/// 菜单栏 App：无屏时自动连随航；UU 远程时手动切到 iPad 单屏，断开后自动恢复
+enum VirtualSingleScreenPolicy {
+    static func shouldEnter(enabled: Bool, hasScreen: Bool, needsReapply: Bool) -> Bool {
+        enabled && (!hasScreen || needsReapply)
+    }
+}
+
+/// 菜单栏 App：无屏时自动连随航；可随时手动切换虚拟单屏并恢复原显示布局
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let defaults = UserDefaults.standard
     private let work = DispatchQueue(label: "sidelinker.work") // 显示配置和随航连接都会阻塞等待，串行放在这里
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-    private let uu = UUWatcher()
-    private var gate = RemoteGate(grace: 30) // UU 日志里见过断开 22 秒后又连上，30 秒内重连不来回切换
+    private var remoteEnabled = false
     private var remoteScreen: VirtualScreen?
-    private var lockAfterRestore = false // UU 会话结束后恢复物理屏，再锁屏
-    private var stableModes: [CGDirectDisplayID: Int32] = [:] // 持续 10 秒没变的分辨率，恢复时用
-    private var pendingModes: [CGDirectDisplayID: Int32] = [:]
-    private var pendingSince = Date()
+    private var remoteNeedsReapply = false // 恢复途中重新开启且恢复被锁屏打断：解锁后重新应用单屏
+    private var postRestoreGuard: PostRestoreGuard? // 退出单屏后短时防止系统异步改动分辨率
     private var busy = false // 显示配置切换中，暂停自动判断
     private var sigterm: DispatchSourceSignal?
 
@@ -38,16 +41,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var settingsWindow: NSWindow?
     private var tourWindow: NSWindow?
     private var previousApp: NSRunningApplication? // 打开菜单前处于前台的 App
-    private var lastUUConnected = false // 只在状态变化时写日志
     private var hotKey: EventHotKeyRef?
+    private var hotKeyRegistered = false
     static let restoreShortcut = "⌃⌥⌘R"
+
+    private let customSizesKey = "customScreenSizes"
+
+    private var customScreenSizes: [ScreenSize] {
+        get {
+            guard let data = defaults.data(forKey: customSizesKey),
+                  let decoded = try? JSONDecoder().decode([ScreenSize].self, from: data) else { return [] }
+            return decoded
+        }
+        set {
+            if let data = try? JSONEncoder().encode(newValue) {
+                defaults.set(data, forKey: customSizesKey)
+            }
+        }
+    }
 
     /// 虚拟屏的尺寸，在设置窗口里选
     private var screenSize: ScreenSize {
-        get { ScreenSize.from(id: defaults.string(forKey: "screenSize")) }
+        get { ScreenSize.from(id: defaults.string(forKey: "screenSize"), custom: customScreenSizes) }
         set { defaults.set(newValue.id, forKey: "screenSize") }
     }
-    private var activeSize: ScreenSize? // 只用 iPad 显示时虚拟屏的尺寸
+    private var activeSize: ScreenSize? // 开启虚拟单屏显示时虚拟屏的尺寸
 
     private var autoEnabled: Bool {
         get { !defaults.bool(forKey: "autoDisabled") }
@@ -78,8 +96,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         sigterm?.resume()
 
         // 上次异常退出时物理屏可能还关着：remoteApplied 为真，tickRemote 会恢复物理屏
-        uu.onPoll = { [weak self] in self?.tickRemote() }
-        uu.start()
+        Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+            self?.tickRemote()
+        }
         Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
             self?.evaluatePortable()
             self?.refreshIcon()
@@ -103,37 +122,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    // MARK: 远程单屏
+    // MARK: 虚拟单屏
 
-    /// 每 2 秒对齐一次：单屏只能手动进入，UU 断开后由 gate 决定退出；锁屏时 macOS 不允许改显示配置，等解锁后再补做
+    /// 每 2 秒对齐一次：用户可随时更改开关请求；显示事务串行收尾，锁屏时等解锁后再补做
     private func tickRemote() {
-        // UU 连入前约 1 秒会改主屏分辨率，断开时显示器还关着，它改不回去，所以平时记下稳定的分辨率
-        if !gate.active && !remoteApplied && !uu.connected {
-            let modes = Displays.modeIDs(of: Displays.online())
-            if modes != pendingModes {
-                pendingModes = modes
-                pendingSince = Date()
-            } else if Date().timeIntervalSince(pendingSince) >= 10 {
-                stableModes = modes
+        let now = Date()
+        let locked = Session.isLocked
+        guard !busy, !locked else {
+            if settingsWindow?.isVisible == true { publish() }
+            return
+        }
+        if VirtualSingleScreenPolicy.shouldEnter(enabled: remoteEnabled, hasScreen: remoteScreen != nil, needsReapply: remoteNeedsReapply) {
+            // 随航连接/断开正在后台队列执行时等它收尾再切单屏，避免队列交错
+            if !connecting { enterRemote() }
+        } else if !remoteEnabled && remoteApplied {
+            exitRemote()
+        } else if !remoteEnabled && !portable && Displays.pendingReady() {
+            restorePendingDisplays()
+        } else if !remoteEnabled, var guardState = postRestoreGuard {
+            let mismatched = Displays.mismatchedRows(in: guardState.rows)
+            let decision = guardState.evaluate(locked: locked, hasMismatch: !mismatched.isEmpty, now: now)
+            switch decision {
+            case .wait:
+                postRestoreGuard = guardState
+            case .reapply:
+                postRestoreGuard = guardState
+                reapplyPostRestore(mismatched)
+            case .clear:
+                postRestoreGuard = nil
             }
         }
-        if uu.connected != lastUUConnected {
-            lastUUConnected = uu.connected
-            Log.write(uu.connected ? "UU 远程已连接" : "UU 远程已断开")
-        }
-        if gate.update(session: uu.connected, now: Date()) { Log.write("UU 断开满 \(Int(gate.grace)) 秒，关闭单屏显示") }
-        if gate.active && uu.connected { lockAfterRestore = true }
-        let locked = Session.isLocked
-        if locked && !gate.active { lockAfterRestore = false } // 已被锁过（如 UU 自动锁屏），解锁后不再重复锁
         if settingsWindow?.isVisible == true { publish() }
-        guard !busy, !locked else { return }
-        if gate.active && remoteScreen == nil {
-            enterRemote()
-        } else if !gate.active && remoteApplied {
-            exitRemote()
-        } else if !gate.active && !portable && Displays.pendingReady() {
-            restorePendingDisplays()
-        }
     }
 
     /// 单屏结束时没接回的显示器后来接上了：按记录还原它的位置和分辨率
@@ -141,30 +160,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         busy = true
         work.async {
             Displays.restorePending()
-            DispatchQueue.main.async { self.busy = false }
+            DispatchQueue.main.async {
+                self.busy = false
+                if self.settingsWindow?.isVisible == true { self.publish() }
+            }
         }
     }
 
     private func enterRemote() {
+        postRestoreGuard = nil
+        let existingScreen = remoteNeedsReapply ? remoteScreen : nil
+        let size = existingScreen == nil ? screenSize : (activeSize ?? screenSize)
+        let physicalIDs = Displays.online().filter { $0 != dummy?.id && $0 != remoteScreen?.id }
+        let modes = Displays.modeSnapshots(of: physicalIDs)
         leavePortable()
-        let size = screenSize
-        guard let screen = VirtualScreen(name: "SideLinker iPad", width: UInt32(size.width), height: UInt32(size.height),
-                                         ppi: 264, productID: 1) else {
-            gate.exit()
-            Log.write("虚拟显示器创建失败")
-            notify("虚拟显示器创建失败")
-            return
+        let screen: VirtualScreen
+        if let existingScreen {
+            screen = existingScreen
+        } else {
+            guard let created = VirtualScreen(name: "SideLinker 虚拟显示器", width: UInt32(size.width), height: UInt32(size.height),
+                                              ppi: 264, productID: 1) else {
+                remoteEnabled = false
+                remoteNeedsReapply = false
+                Log.write("虚拟显示器创建失败")
+                notify("虚拟显示器创建失败")
+                return
+            }
+            screen = created
         }
+        remoteNeedsReapply = false
         remoteScreen = screen
         activeSize = size
         busy = true
-        Log.write("开启单屏显示：\(size.summary)")
-        let modes = stableModes
+        Log.write("\(existingScreen == nil ? "开启" : "重新应用")单屏显示：\(size.summary)")
         work.async {
             let allOff = Displays.enterSingleScreen(screen, modes: modes)
             DispatchQueue.main.async {
                 self.busy = false
                 self.refreshIcon()
+                self.publish()
+                self.syncOpenMenu()
                 if !allOff {
                     Log.write("部分显示器无法停用，已改为镜像显示")
                     self.notify("部分显示器无法停用，已改为镜像显示")
@@ -176,24 +211,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func exitRemote() {
         var screen = remoteScreen
         remoteScreen = nil
+        remoteNeedsReapply = false
         busy = true
         work.async {
-            let restored = Displays.restore(releasing: &screen)
+            let (restored, expected) = Displays.restore(releasing: &screen)
             DispatchQueue.main.async {
                 self.busy = false
                 guard restored else {
-                    Log.write("恢复物理显示器时处于锁屏，解锁后重试")
-                    self.remoteScreen = screen // 恢复途中被锁屏：留着虚拟屏，解锁后重试
+                    Log.write("恢复物理显示器时处于锁屏，解锁后按最新开关请求重试")
+                    self.remoteScreen = screen // 恢复途中被锁屏：留着虚拟屏，解锁后按最新请求恢复或重进单屏
+                    self.remoteNeedsReapply = true
+                    self.publish()
+                    self.syncOpenMenu()
                     return
                 }
                 Log.write("已恢复物理显示器")
                 self.activeSize = nil
-                self.refreshIcon()
-                if self.lockAfterRestore {
-                    Log.write("锁屏")
-                    Session.lock()
+                if !expected.isEmpty {
+                    self.postRestoreGuard = PostRestoreGuard(rows: expected, now: Date())
                 }
-                self.lockAfterRestore = false
+                self.refreshIcon()
+                self.publish()
+                self.syncOpenMenu()
+            }
+        }
+    }
+
+    /// 退出单屏后若分辨率被系统异步顶回默认模式，重新按原记录还原
+    private func reapplyPostRestore(_ mismatched: [[Int]]) {
+        guard !mismatched.isEmpty else { return }
+        Log.write("检测到恢复后显示器分辨率偏移，重新还原：\(mismatched.map { $0[0] })")
+        busy = true
+        work.async {
+            Displays.applyLayout(mismatched)
+            DispatchQueue.main.async {
+                self.busy = false
+                if self.settingsWindow?.isVisible == true { self.publish() }
             }
         }
     }
@@ -201,8 +254,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: 便携随航
 
     private func evaluatePortable() {
-        // 远程单屏关掉的物理屏不算「没有显示器」
-        guard !busy, !connecting, !gate.active, !remoteApplied else { return }
+        // 虚拟单屏关掉的物理屏不算「没有显示器」
+        guard !busy, !connecting, !remoteEnabled, !remoteApplied else { return }
         let sidecarOn = !Sidecar.connected().isEmpty
         let displays = Set(Displays.online()).subtracting([dummy?.id, remoteScreen?.id].compactMap { $0 })
         if manualDisconnect {
@@ -281,9 +334,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 if let connected {
                     self.defaults.set(Sidecar.identifier(connected), forKey: "preferredDevice")
                     self.notify("随航已连接：\(Sidecar.name(connected))")
-                    self.evaluatePortable()
+                    if !self.remoteEnabled && !self.remoteApplied { self.evaluatePortable() }
                     self.refreshIcon()
                 }
+                if self.remoteEnabled && self.remoteScreen == nil { self.tickRemote() }
             }
         }
     }
@@ -293,7 +347,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private enum State { case remote, restoring, sidecar(String), connecting, waiting, idle }
 
     private func currentState() -> State {
-        if remoteApplied { return gate.active ? .remote : .restoring }
+        if remoteEnabled || remoteApplied { return remoteEnabled ? .remote : .restoring }
         if let device = Sidecar.connected().first { return .sidecar(Sidecar.name(device)) }
         if connecting { return .connecting }
         return portable ? .waiting : .idle
@@ -314,8 +368,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem.button?.image = image
     }
 
-    /// 第一组列出当前已建立的连接；随航和远程连接两组未连接时只显示标题，已连接时展开详情。
-    /// 可点的是「使用 iPad 单屏显示」「设置…」和「退出」
+    /// 第一组列出随航连接和虚拟单屏状态；下方可随时切换虚拟单屏。
+    /// 可点的是「虚拟单屏显示」「设置…」和「退出」
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
         refreshIcon()
@@ -325,17 +379,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         var status: [NSMenuItem] = []
         if !sidecar.isEmpty { status.append(info("随航已连接", symbol: "ipad.landscape.badge.play")) }
         if remoteApplied {
-            status.append(info(gate.active ? "正在使用 iPad 单屏显示" : "正在恢复物理显示器",
-                               detail: Session.isLocked && !gate.active ? "将在解锁后继续" : "",
+            status.append(info(remoteEnabled ? "正在使用虚拟单屏显示" : "正在恢复物理显示器",
+                               detail: Session.isLocked && !remoteEnabled ? "将在解锁后继续" : "",
                                symbol: "rectangle.inset.filled"))
-        } else if uu.connected {
-            status.append(info("远程连接已建立", symbol: "display"))
+        } else if remoteEnabled {
+            status.append(info("正在开启虚拟单屏显示", symbol: "rectangle.inset.filled"))
         }
         if status.isEmpty {
             let failures = sidecarAttempt?.failures ?? 0
             status.append(info(connecting ? (disconnecting ? "正在断开随航…" : "正在连接随航…") : portable ? "正在等待 iPad" : "未建立连接",
                                detail: portable && !connecting && failures > 0 ? "已连续失败 \(failures) 次，将自动重试" : ""))
         }
+        status.first?.tag = 1
         status.forEach(menu.addItem)
 
         menu.addItem(.separator())
@@ -353,15 +408,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         menu.addItem(.separator())
-        menu.addItem(.sectionHeader(title: "远程连接 · " + (uu.connected ? "已连接" : uu.detectable ? "未连接" : "无法检测")))
-        // 与设置窗口中的开关条件一致：UU 已连接，或单屏仍在开启中时可以操作
-        if uu.connected || gate.active {
-            let toggle = NSMenuItem()
-            toggle.view = SwitchRow(title: "使用 iPad 单屏显示", detail: (activeSize ?? screenSize).summary,
-                                    symbol: "rectangle.inset.filled", on: gate.active, enabled: !model.busy,
-                                    target: self, action: #selector(toggleRemote))
-            menu.addItem(toggle)
-        }
+        menu.addItem(.sectionHeader(title: "虚拟显示"))
+        let toggle = NSMenuItem()
+        toggle.tag = 2
+        toggle.view = SwitchRow(title: "虚拟单屏显示", detail: (activeSize ?? screenSize).summary,
+                                symbol: "rectangle.inset.filled", on: remoteEnabled, enabled: true,
+                                target: self, action: #selector(toggleRemote))
+        menu.addItem(toggle)
 
         menu.addItem(.separator())
         let settings = NSMenuItem(title: "设置…", action: #selector(showSettings), keyEquivalent: ",")
@@ -417,13 +470,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
                 self.refreshIcon()
                 self.publish()
+                if self.remoteEnabled && self.remoteScreen == nil { self.tickRemote() }
             }
         }
     }
 
     @objc private func toggleRemote() {
         model.toggleRemote()
-        DispatchQueue.main.async { if let menu = self.statusItem.menu { self.menuNeedsUpdate(menu) } }
+        syncOpenMenu()
+    }
+
+    /// 菜单展开期间就地同步开关和状态行，避免 removeAllItems() 销毁交互中的 SwitchRow
+    private func syncOpenMenu() {
+        guard let menu = statusItem.menu else { return }
+        if let statusItem = menu.item(withTag: 1) {
+            if remoteApplied {
+                statusItem.title = remoteEnabled ? "正在使用虚拟单屏显示" : "正在恢复物理显示器"
+                if #available(macOS 14.4, *) {
+                    statusItem.subtitle = Session.isLocked && !remoteEnabled ? "将在解锁后继续" : ""
+                }
+            } else {
+                statusItem.title = remoteEnabled ? "正在开启虚拟单屏显示" : model.sidecarDevices.contains(where: \.connected) ? "随航已连接" : "未建立连接"
+                if #available(macOS 14.4, *) { statusItem.subtitle = "" }
+            }
+        }
+        if let row = menu.item(withTag: 2)?.view as? SwitchRow {
+            row.update(on: remoteEnabled, enabled: true)
+        }
+        for item in menu.items where item.representedObject is String {
+            item.isEnabled = !connecting && !remoteApplied
+        }
     }
 
     /// 不可点的信息行
@@ -485,13 +561,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         update(\.autoConnect, autoEnabled)
         update(\.sidecarBusy, connecting || remoteApplied)
         update(\.sidecarAttempt, sidecarAttempt)
-        update(\.uuConnected, uu.connected)
-        update(\.uuDetectable, uu.detectable)
-        update(\.remoteActive, gate.active)
+        update(\.remoteActive, remoteEnabled)
         update(\.activeSize, activeSize)
-        update(\.busy, busy || (remoteApplied && !gate.active))
+        update(\.busy, busy || (remoteApplied && !remoteEnabled) || (remoteEnabled && remoteScreen == nil))
+        update(\.customScreenSizes, customScreenSizes)
         update(\.screenSize, screenSize)
         update(\.launchAtLogin, LoginItem.isEnabled)
+        update(\.restoreShortcutAvailable, hotKeyRegistered)
     }
 
     private func update<T: Equatable>(_ key: ReferenceWritableKeyPath<SettingsModel, T>, _ value: T) {
@@ -511,14 +587,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let id = EventHotKeyID(signature: OSType(0x534C_4E4B), id: 1) // 'SLNK'
         let status = RegisterEventHotKey(UInt32(kVK_ANSI_R), UInt32(controlKey | optionKey | cmdKey), id,
                                          GetApplicationEventTarget(), 0, &hotKey)
-        if status != noErr { Log.write("紧急恢复快捷键注册失败：\(status)") }
+        hotKeyRegistered = status == noErr
+        if !hotKeyRegistered { Log.write("紧急恢复快捷键注册失败：\(status)") }
     }
 
     private func emergencyRestore() {
         Log.write("按下紧急恢复快捷键")
-        guard gate.active || remoteApplied else { return }
-        gate.exit()
-        lockAfterRestore = false
+        guard remoteEnabled || remoteApplied else { return }
+        remoteEnabled = false
         tickRemote() // 正在切换时由下一次轮询执行恢复
         refreshIcon()
         publish()
@@ -534,12 +610,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         model.toggleSidecar = { [weak self] id in self?.toggleSidecar(id) }
         model.toggleRemote = { [weak self] in
             guard let self else { return }
-            if gate.active {
+            // 事务执行期间也允许反向选择，当前事务结束后由 tickRemote 对齐最新请求
+            if remoteEnabled {
                 Log.write("手动关闭单屏显示")
-                gate.exit()
-                lockAfterRestore = false
+                remoteEnabled = false
             } else {
-                gate.enter()
+                remoteEnabled = true
             }
             tickRemote()
             refreshIcon()
@@ -549,6 +625,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         model.setScreenSize = { [weak self] size in
             guard let self else { return }
             screenSize = size
+            publish()
+        }
+        model.addCustomScreenSize = { [weak self] size in
+            guard let self else { return }
+            var list = customScreenSizes
+            list.append(size)
+            customScreenSizes = list
+            screenSize = size
+            publish()
+        }
+        model.removeCustomScreenSize = { [weak self] id in
+            guard let self else { return }
+            var list = customScreenSizes
+            list.removeAll { $0.id == id }
+            customScreenSizes = list
+            if defaults.string(forKey: "screenSize") == id {
+                screenSize = .standard
+            }
             publish()
         }
         model.setLaunchAtLogin = { [weak self] on in
@@ -573,13 +667,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
 /// 菜单里的开关行：图标、标题（可带副标题）和右侧的滑动开关，样式参照控制中心
 private final class SwitchRow: NSView {
+    private let icon: NSImageView
+    private let name: NSTextField
+    private let toggle = NSSwitch()
+
     init(title: String, detail: String?, symbol: String, on: Bool, enabled: Bool, target: AnyObject, action: Selector) {
+        icon = NSImageView(image: NSImage(systemSymbolName: symbol, accessibilityDescription: nil) ?? NSImage())
+        name = NSTextField(labelWithString: title)
         super.init(frame: NSRect(x: 0, y: 0, width: 260, height: detail == nil ? 28 : 40))
         autoresizingMask = .width // 跟随菜单宽度
 
-        let icon = NSImageView(image: NSImage(systemSymbolName: symbol, accessibilityDescription: nil) ?? NSImage())
         icon.contentTintColor = enabled ? .labelColor : .disabledControlTextColor
-        let name = NSTextField(labelWithString: title)
         name.font = .menuFont(ofSize: 0)
         name.textColor = enabled ? .labelColor : .disabledControlTextColor
         let texts = NSStackView(views: [name])
@@ -592,7 +690,6 @@ private final class SwitchRow: NSView {
             sub.textColor = .secondaryLabelColor
             texts.addArrangedSubview(sub)
         }
-        let toggle = NSSwitch()
         toggle.controlSize = .mini
         toggle.state = on ? .on : .off
         toggle.isEnabled = enabled
@@ -612,12 +709,20 @@ private final class SwitchRow: NSView {
         frame.size.width = max(frame.width, fittingSize.width) // 副标题较长时撑宽菜单，不截断
     }
 
+    func update(on: Bool, enabled: Bool) {
+        toggle.state = on ? .on : .off
+        toggle.isEnabled = enabled
+        icon.contentTintColor = enabled ? .labelColor : .disabledControlTextColor
+        name.textColor = enabled ? .labelColor : .disabledControlTextColor
+    }
+
     required init?(coder: NSCoder) { fatalError() }
 }
 
 /// 运行日志：~/Library/Logs/SideLinker.log，可在「控制台」App 中查看。超过 1 MB 时改名为 SideLinker.old.log 重新开始
 enum Log {
     static let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/SideLinker.log")
+    private static let queue = DispatchQueue(label: "sidelinker.log")
     private static let formatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
@@ -625,17 +730,18 @@ enum Log {
     }()
 
     static func write(_ text: String) {
-        let line = "\(formatter.string(from: Date())) \(text)\n"
-        // 后台队列也会调用，统一到主线程写，避免交错；主线程上直接写，退出前的记录才不会丢
-        if Thread.isMainThread { append(line) } else { DispatchQueue.main.async { append(line) } }
+        let now = Date()
+        // 叶子串行队列：既保证 DateFormatter 和文件写入线程安全，也避免主线程退出前丢日志
+        queue.sync { append("\(formatter.string(from: now)) \(text)\n") }
     }
 
-    /// 主线程卡住时由其他线程直接写
+    /// 主线程卡住时由其他线程调用（与 write 共用串行队列，不会交错）
     static func writeNow(_ text: String) {
-        append("\(formatter.string(from: Date())) \(text)\n")
+        write(text)
     }
 
     private static func append(_ line: String) {
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         let size = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? Int ?? 0
         if size > 1_000_000 {
             let old = url.deletingLastPathComponent().appendingPathComponent("SideLinker.old.log")
