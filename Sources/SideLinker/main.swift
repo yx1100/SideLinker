@@ -48,7 +48,19 @@ func selftest() -> Int32 {
     check(!Displays.shouldDeferRestore(savedIDs: [1, 2], onlineIDs: [1, 2], isLocked: true), "全部显示器上线后可以恢复")
     check(!Displays.shouldDeferRestore(savedIDs: [1, 2], onlineIDs: [1], isLocked: false), "未锁屏时允许处理已拔掉的显示器")
 
+    var crossDeskParser = CrossDeskLogParser()
+    let crossDeskEvents = crossDeskParser.append(Data("\(CrossDeskLogParser.connectedMarker)\n\(CrossDeskLogParser.disconnectedMarker)\n".utf8))
+    check(crossDeskEvents == [.connected, .disconnected], "CrossDesk 明确连接和最后控制端断连事件")
+
     let t = Date()
+    var remoteSchedule = RemoteRestoreSchedule(grace: 10)
+    remoteSchedule.disconnected(remoteEnabled: true, now: t)
+    check(!remoteSchedule.due(now: t + 9), "CrossDesk 断连宽限期内不恢复")
+    remoteSchedule.connected()
+    check(!remoteSchedule.due(now: t + 10), "CrossDesk 重连取消自动恢复")
+    remoteSchedule.disconnected(remoteEnabled: true, now: t + 11)
+    check(remoteSchedule.due(now: t + 21), "CrossDesk 未重连时到期自动恢复")
+
     let row = [1, 0, 0, 73]
     var guardState = PostRestoreGuard(rows: [row], now: t)
     check(guardState.evaluate(locked: true, hasMismatch: false, now: t) == .wait, "锁屏时等待恢复核对")

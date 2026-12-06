@@ -19,9 +19,9 @@ struct TourView: View {
         Page(symbol: "ipad.landscape.badge.play", tint: .teal, title: "随航",
              text: "Mac 接着显示器时，照常使用系统的随航。Mac 没有接任何显示器时，登录后自动连接最近使用的 iPad，让它成为唯一的显示器。"),
         Page(symbol: "display", tint: .indigo, title: "虚拟单屏显示",
-             text: "需要只保留一块屏幕时，先在设置里选好或自定义目标尺寸，再从菜单栏或设置开启「虚拟单屏显示」。物理显示器会暂时停用，仅保留一块匹配尺寸的虚拟显示器。"),
+             text: "需要只保留一块屏幕时，先在设置里选好或自定义目标尺寸，再从菜单栏或设置开启「虚拟单屏显示」。使用 CrossDesk 时，SideLinker 可以在断连后自动恢复物理显示器。"),
         Page(symbol: "arrow.uturn.backward.circle", tint: .orange, title: "随时恢复物理显示器",
-             text: "关闭「虚拟单屏显示」即可恢复原显示布局。坐在 Mac 前看不到画面时，按 \(AppDelegate.restoreShortcut) 立即恢复。"),
+             text: "CrossDesk 最后一个控制端断开 10 秒后自动恢复，重新连接会取消；也可以手动关闭单屏。坐在 Mac 前看不到画面时，按 \(AppDelegate.restoreShortcut) 立即恢复。"),
         Page(symbol: "power", tint: .green, title: "开始使用",
              text: "建议开启登录时启动：开机后自动运行；App 意外退出或无响应时，系统会重新启动它并恢复显示器。之后可以在菜单栏图标的「设置…」中修改。"),
     ]

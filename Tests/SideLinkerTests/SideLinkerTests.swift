@@ -98,6 +98,59 @@ final class SideLinkerTests: XCTestCase {
         XCTAssertFalse(Displays.shouldDeferRestore(savedIDs: [], onlineIDs: [], isLocked: true))
     }
 
+    func testCrossDeskLogParserRecognizesExplicitEventsAcrossChunks() {
+        var parser = CrossDeskLogParser()
+        let first = Data("[info] Requested display and system idle-sleep inhibition for screen ".utf8)
+        XCTAssertEqual(parser.append(first), [])
+
+        let second = Data("sharing\n[info] Last remote controller disconnected; recovering privacy, reason=connection_closed\n".utf8)
+        XCTAssertEqual(parser.append(second), [.connected, .disconnected])
+        XCTAssertEqual(parser.append(Data("[info] Stop screen capturer\n".utf8)), [])
+    }
+
+    func testCrossDeskLogCursorStartsAtEOFAndResetsOnRotation() {
+        var cursor = CrossDeskLogCursor()
+        XCTAssertEqual(cursor.plan(fileNumber: 10, size: 500), .initialize)
+        XCTAssertEqual(cursor.offset, 500, "首次成功打开时跳过全部历史日志")
+
+        XCTAssertEqual(cursor.plan(fileNumber: 10, size: 520), .append)
+        cursor.advance(by: 20)
+        XCTAssertEqual(cursor.offset, 520)
+
+        XCTAssertEqual(cursor.plan(fileNumber: 11, size: 80), .reset)
+        XCTAssertEqual(cursor.offset, 0, "轮换后必须从新文件开头读取")
+        XCTAssertEqual(cursor.plan(fileNumber: 11, size: 100), .append)
+        cursor.advance(by: 100)
+        XCTAssertEqual(cursor.plan(fileNumber: 11, size: 20), .reset, "文件缩小时不能沿用旧偏移")
+        XCTAssertEqual(cursor.offset, 0)
+    }
+
+    func testRemoteRestoreScheduleHandlesReconnectAndManualCancellation() {
+        let t = Date()
+        var schedule = RemoteRestoreSchedule(grace: 10)
+        schedule.disconnected(remoteEnabled: false, now: t)
+        XCTAssertNil(schedule.restoreAt)
+
+        schedule.disconnected(remoteEnabled: true, now: t)
+        XCTAssertEqual(schedule.restoreAt, t + 10)
+        schedule.disconnected(remoteEnabled: true, now: t + 1)
+        XCTAssertEqual(schedule.restoreAt, t + 10, "重复断连事件不应延长宽限期")
+        XCTAssertFalse(schedule.due(now: t + 9))
+
+        schedule.connected()
+        XCTAssertNil(schedule.restoreAt)
+        XCTAssertFalse(schedule.due(now: t + 20))
+
+        schedule.disconnected(remoteEnabled: true, now: t + 20)
+        schedule.cancel()
+        XCTAssertNil(schedule.restoreAt)
+
+        schedule.disconnected(remoteEnabled: true, now: t + 30)
+        XCTAssertFalse(schedule.due(now: t + 39))
+        XCTAssertTrue(schedule.due(now: t + 40))
+        XCTAssertNil(schedule.restoreAt)
+    }
+
     func testPostRestoreGuardReappliesOnceAndExpires() {
         let t = Date()
         let mode1440 = DisplayModeSnapshot(id: 73, width: 2560, height: 1440, pixelWidth: 5120, pixelHeight: 2880, refreshMilliHz: 144_000)

@@ -15,6 +15,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let defaults = UserDefaults.standard
     private let work = DispatchQueue(label: "sidelinker.work") // 显示配置和随航连接都会阻塞等待，串行放在这里
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+    private var remoteWatchers: [any RemoteSessionWatcher] = []
+    private var remoteRestore = RemoteRestoreSchedule(grace: 10)
     private var remoteEnabled = false
     private var remoteScreen: VirtualScreen?
     private var remoteNeedsReapply = false // 恢复途中重新开启且恢复被锁屏打断：解锁后重新应用单屏
@@ -72,6 +74,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         set { defaults.set(!newValue, forKey: "autoDisabled") }
     }
 
+    private var crossDeskAutoRestore: Bool {
+        get { defaults.object(forKey: "crossDeskAutoRestore") as? Bool ?? true }
+        set { defaults.set(newValue, forKey: "crossDeskAutoRestore") }
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         if let id = Bundle.main.bundleIdentifier, NSRunningApplication.runningApplications(withBundleIdentifier: id).count > 1 {
             exit(0)
@@ -94,6 +101,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         sigterm = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
         sigterm?.setEventHandler { NSApp.terminate(nil) }
         sigterm?.resume()
+
+        let crossDesk = CrossDeskLogWatcher()
+        crossDesk.onEvent = { [weak self] event in self?.handleRemoteSession(event) }
+        remoteWatchers = [crossDesk]
+        remoteWatchers.forEach { $0.start() }
 
         // 上次异常退出时物理屏可能还关着：remoteApplied 为真，tickRemote 会恢复物理屏
         Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
@@ -127,6 +139,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// 每 2 秒对齐一次：用户可随时更改开关请求；显示事务串行收尾，锁屏时等解锁后再补做
     private func tickRemote() {
         let now = Date()
+        if remoteRestore.due(now: now), remoteEnabled {
+            remoteEnabled = false
+            Log.write("CrossDesk 会话未重连，自动恢复物理显示器")
+        }
         let locked = Session.isLocked
         guard !busy, !locked else {
             if settingsWindow?.isVisible == true { publish() }
@@ -153,6 +169,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
         if settingsWindow?.isVisible == true { publish() }
+    }
+
+    private func handleRemoteSession(_ event: RemoteSessionEvent) {
+        switch event {
+        case .connected:
+            let wasPending = remoteRestore.restoreAt != nil
+            remoteRestore.connected()
+            if wasPending { Log.write("CrossDesk 已重新连接，取消自动恢复") }
+        case .disconnected:
+            guard crossDeskAutoRestore, remoteEnabled else { return }
+            let wasPending = remoteRestore.restoreAt != nil
+            remoteRestore.disconnected(remoteEnabled: remoteEnabled, now: Date())
+            if !wasPending, remoteRestore.restoreAt != nil {
+                Log.write("CrossDesk 最后控制端已断开，将在 \(Int(remoteRestore.grace)) 秒后恢复物理显示器")
+            }
+        }
     }
 
     /// 单屏结束时没接回的显示器后来接上了：按记录还原它的位置和分辨率
@@ -562,6 +594,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         update(\.sidecarBusy, connecting || remoteApplied)
         update(\.sidecarAttempt, sidecarAttempt)
         update(\.remoteActive, remoteEnabled)
+        update(\.crossDeskAutoRestore, crossDeskAutoRestore)
         update(\.activeSize, activeSize)
         update(\.busy, busy || (remoteApplied && !remoteEnabled) || (remoteEnabled && remoteScreen == nil))
         update(\.customScreenSizes, customScreenSizes)
@@ -595,6 +628,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         Log.write("按下紧急恢复快捷键")
         guard remoteEnabled || remoteApplied else { return }
         remoteEnabled = false
+        remoteRestore.cancel()
         tickRemote() // 正在切换时由下一次轮询执行恢复
         refreshIcon()
         publish()
@@ -611,6 +645,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         model.toggleRemote = { [weak self] in
             guard let self else { return }
             // 事务执行期间也允许反向选择，当前事务结束后由 tickRemote 对齐最新请求
+            remoteRestore.cancel()
             if remoteEnabled {
                 Log.write("手动关闭单屏显示")
                 remoteEnabled = false
@@ -622,6 +657,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             publish()
         }
         model.showTour = { [weak self] in self?.showTour() }
+        model.setCrossDeskAutoRestore = { [weak self] on in
+            guard let self else { return }
+            crossDeskAutoRestore = on
+            if !on { remoteRestore.cancel() }
+            publish()
+        }
         model.setScreenSize = { [weak self] size in
             guard let self else { return }
             screenSize = size

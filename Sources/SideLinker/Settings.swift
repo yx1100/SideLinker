@@ -87,6 +87,7 @@ final class SettingsModel: ObservableObject {
     @Published var sidecarAttempt: Attempt?
     @Published var sidecarBusy = false // 正在连接或断开，或单屏显示中：随航按钮不可用
     @Published var remoteActive = false
+    @Published var crossDeskAutoRestore = true
     @Published var activeSize: ScreenSize? // 开启虚拟单屏显示时虚拟屏的尺寸
     @Published var busy = false
     @Published var screenSize = ScreenSize.standard
@@ -102,6 +103,7 @@ final class SettingsModel: ObservableObject {
     var removeCustomScreenSize: (String) -> Void = { _ in }
     var setLaunchAtLogin: (Bool) -> Void = { _ in }
     var showTour: () -> Void = {}
+    var setCrossDeskAutoRestore: (Bool) -> Void = { _ in }
 }
 
 private enum Pane: String, CaseIterable, Identifiable {
@@ -291,6 +293,16 @@ struct SettingsView: View {
                 .font(.footnote)
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        Section {
+            Toggle(isOn: binding(\.crossDeskAutoRestore, model.setCrossDeskAutoRestore)) {
+                Text("断开后自动恢复物理显示器")
+                Text("最后一个控制端断开 10 秒后执行；重新连接会取消恢复")
+            }
+        } header: {
+            Text("CrossDesk")
+        } footer: {
+            Text("请关闭 CrossDesk 的「连接断开后锁屏」，确保先恢复物理显示器。SideLinker 不会再次锁屏。")
         }
     }
 
