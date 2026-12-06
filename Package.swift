@@ -7,5 +7,6 @@ let package = Package(
     targets: [
         .target(name: "CGPrivate"),
         .executableTarget(name: "SideLinker", dependencies: ["CGPrivate"]),
+        .testTarget(name: "SideLinkerTests", dependencies: ["SideLinker"]),
     ]
 )
