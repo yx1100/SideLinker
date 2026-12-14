@@ -12,6 +12,33 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/"
 cp Resources/Info.plist "$APP/Contents/"
 cp Resources/AppIcon.icns "$APP/Contents/Resources/"
+if METADATA_PROC=$(xcrun --find appintentsmetadataprocessor 2>/dev/null); then
+  CONST_LIST=$(mktemp)
+  SRC_LIST=$(mktemp)
+  find .build -path "*Release*" -name "*.swiftconstvalues" > "$CONST_LIST" 2>/dev/null || true
+  if [[ ! -s "$CONST_LIST" ]]; then
+    find .build -name "*.swiftconstvalues" > "$CONST_LIST" 2>/dev/null || true
+  fi
+  find Sources/SideLinker -name "*.swift" > "$SRC_LIST"
+  if [[ -s "$CONST_LIST" ]]; then
+    TOOLCHAIN_DIR=$(dirname "$(dirname "$METADATA_PROC")")
+    SDK_ROOT=$(xcrun --sdk macosx --show-sdk-path)
+    XCODE_VER=$(xcodebuild -version 2>/dev/null | awk '/Xcode/{print $2; exit}')
+    "$METADATA_PROC" \
+      --output "$APP/Contents/Resources/Metadata.appintents" \
+      --toolchain-dir "$TOOLCHAIN_DIR" \
+      --module-name "SideLinker" \
+      --sdk-root "$SDK_ROOT" \
+      --xcode-version "${XCODE_VER:-27.0}" \
+      --platform-family "macOS" \
+      --deployment-target "27.0" \
+      --target-triple "arm64-apple-macos27.0" \
+      --source-file-list "$SRC_LIST" \
+      --swift-const-vals-list "$CONST_LIST" \
+      --force-metadata-output || echo "提示：AppIntents 元数据提取跳过（不影响 sidelinker:// 与 CLI）"
+  fi
+  rm -f "$CONST_LIST" "$SRC_LIST"
+fi
 codesign --force --sign - "$APP"
 echo "已构建 $APP"
 

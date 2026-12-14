@@ -2,7 +2,7 @@ import AppKit
 import CoreGraphics
 import Foundation
 
-/// 便携随航控制器：仅在无物理显示器时启用 USB iPad 接入监听与占位屏，有物理屏时不常驻 USB 监测
+/// 便携随航控制器：严格分离「无屏便携会话」与「随航连接动作态」，仅在无物理屏时监听 USB iPad
 @MainActor
 final class PortableSidecarController {
     enum Phase: Equatable {
@@ -10,8 +10,13 @@ final class PortableSidecarController {
         case waitingForDummy
         case waitingForUSB
         case waitingForRetry
-        case connecting
         case connected
+    }
+
+    enum Activity: Equatable {
+        case idle
+        case connecting
+        case disconnecting
     }
 
     private let defaults: UserDefaults
@@ -20,12 +25,14 @@ final class PortableSidecarController {
     private let notify: (String) -> Void
     private let onStateChanged: () -> Void
 
+    private(set) var isPortableSession = false
     private(set) var phase: Phase = .idle
+    private(set) var activity: Activity = .idle
     private(set) var deviceSnapshots: [SidecarDeviceSnapshot] = []
-    private(set) var disconnecting = false
     private(set) var lastAttempt: SidecarAttempt?
     private(set) var activeTransport: SidecarTransport = .unknown
 
+    private var usbAttachedSnapshot = false
     private var baseline: Set<CGDirectDisplayID> = []
     private var dummy: VirtualScreen?
     private var dummySpec: DummyDisplaySpec = .initial
@@ -47,8 +54,9 @@ final class PortableSidecarController {
     private var wakeObserver: NSObjectProtocol?
     private var isRefreshingSnapshots = false
 
-    var isConnecting: Bool { phase == .connecting }
-    var isPortableActive: Bool { phase != .idle }
+    var isConnecting: Bool { activity != .idle }
+    var disconnecting: Bool { activity == .disconnecting }
+    var isPortableActive: Bool { isPortableSession }
     var isUSBMonitorRunning: Bool { usbMonitor?.isRunning ?? false }
     var dummyDisplayID: CGDirectDisplayID? { dummy?.id }
 
@@ -117,6 +125,16 @@ final class PortableSidecarController {
         CGDisplayRemoveReconfigurationCallback(displayReconfigCallback, Unmanaged.passUnretained(self).toOpaque())
     }
 
+    func handleScreenUnlocked() {
+        loggedWaitingForUSB = false
+        guard isPortableSession, !deviceSnapshots.contains(where: \.connected), activity == .idle else {
+            refreshSnapshotsOnly()
+            return
+        }
+        nextAttempt = .distantPast
+        refreshAndEvaluate()
+    }
+
     func refreshSnapshotsOnly(completion: (() -> Void)? = nil) {
         guard !isRefreshingSnapshots else {
             completion?()
@@ -125,11 +143,13 @@ final class PortableSidecarController {
         isRefreshingSnapshots = true
         sidecarQueue.async { [weak self] in
             let snapshots = SidecarService.deviceSnapshots()
+            let anyUSB = snapshots.contains(where: \.usbAvailable) || SidecarService.isUSBiPadAttached()
             let connected = snapshots.first(where: \.connected)
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.isRefreshingSnapshots = false
                 self.deviceSnapshots = snapshots
+                self.usbAttachedSnapshot = anyUSB
                 self.activeTransport = connected?.transport ?? .unknown
                 self.onStateChanged()
                 completion?()
@@ -150,20 +170,40 @@ final class PortableSidecarController {
         return excluded
     }
 
+    /// 桌面连着随航进入虚拟单屏时断开随航，防止随航屏被误收进原显示布局
+    func disconnectConnectedForRemote() {
+        guard deviceSnapshots.contains(where: \.connected) || !DisplayManager.sidecarDisplayIDs().isEmpty else { return }
+        Log.write("开启虚拟单屏前断开随航连接")
+        sidecarQueue.async { [weak self] in
+            for device in SidecarService.connected() {
+                _ = SidecarService.disconnect(device)
+            }
+            let updatedSnapshots = SidecarService.deviceSnapshots()
+            let anyUSB = updatedSnapshots.contains(where: \.usbAvailable) || SidecarService.isUSBiPadAttached()
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.deviceSnapshots = updatedSnapshots
+                self.usbAttachedSnapshot = anyUSB
+                self.activeTransport = updatedSnapshots.first(where: \.connected)?.transport ?? .unknown
+                self.onStateChanged()
+            }
+        }
+    }
+
     func evaluate() {
-        guard !isRemoteBlocking(), phase != .connecting, phase != .waitingForDummy else { return }
+        guard !isRemoteBlocking(), activity == .idle, phase != .waitingForDummy else { return }
 
         let sidecarOn = deviceSnapshots.contains(where: \.connected)
         let displays = Set(DisplayManager.online()).subtracting(ownedDummyIDs)
 
         if manualDisconnect {
-            if isPortableActive { leavePortable() }
+            if isPortableSession { leavePortable() }
             if !displays.isEmpty { manualDisconnect = false }
             onStateChanged()
             return
         }
 
-        guard isPortableActive else {
+        guard isPortableSession else {
             if autoEnabled, !sidecarOn, displays.isEmpty || defaults.bool(forKey: "debugForcePortable") {
                 enterPortable(baseline: displays)
             }
@@ -174,7 +214,7 @@ final class PortableSidecarController {
         if sidecarOn {
             if !extra.isEmpty {
                 if sidecarDisplay == nil && extra.count == 1, let id = extra.first {
-                    // 随航刚连上：先读取 iPad 实际分辨率与物理尺寸，再让占位屏自适应对齐并镜像
+                    // 随航刚连上：读取 iPad 实际分辨率并让占位屏自适应对齐镜像
                     sidecarDisplay = id
                     phase = .connected
                     fastConnectRetriesRemaining = 0
@@ -213,7 +253,7 @@ final class PortableSidecarController {
             return
         }
 
-        if connectionPolicy == .wiredOnly && !deviceSnapshots.contains(where: \.usbAvailable) && !SidecarService.isUSBiPadAttached() {
+        if connectionPolicy == .wiredOnly && !usbAttachedSnapshot {
             phase = .waitingForUSB
             if !loggedWaitingForUSB {
                 loggedWaitingForUSB = true
@@ -232,15 +272,14 @@ final class PortableSidecarController {
         }
     }
 
-    func toggleManual(deviceID: String) {
-        guard phase != .connecting, !isRemoteBlocking() else { return }
+    func toggleManual(deviceID: String, policyOverride: SidecarConnectionPolicy? = nil) {
+        guard activity == .idle, !isRemoteBlocking() else { return }
         let snapshot = deviceSnapshots.first(where: { $0.id == deviceID })
         let name = snapshot?.name ?? "iPad"
         let wasConnected = snapshot?.connected ?? false
-        let policy = connectionPolicy
+        let policy = policyOverride ?? connectionPolicy
 
-        phase = .connecting
-        disconnecting = wasConnected
+        activity = wasConnected ? .disconnecting : .connecting
         manualDisconnect = wasConnected
         fastConnectRetriesRemaining = 0
         fastConnectWorkItem?.cancel()
@@ -258,11 +297,13 @@ final class PortableSidecarController {
                 result = SidecarActionResult(ok: false, transport: .unknown, errorDescription: "未找到目标 iPad 设备")
             }
             let updatedSnapshots = SidecarService.deviceSnapshots()
+            let anyUSB = updatedSnapshots.contains(where: \.usbAvailable) || SidecarService.isUSBiPadAttached()
 
             DispatchQueue.main.async {
                 guard let self else { return }
-                self.disconnecting = false
+                self.activity = .idle
                 self.deviceSnapshots = updatedSnapshots
+                self.usbAttachedSnapshot = anyUSB
                 self.activeTransport = updatedSnapshots.first(where: \.connected)?.transport ?? result.transport
 
                 if !wasConnected {
@@ -278,14 +319,49 @@ final class PortableSidecarController {
                         Log.write("提示：当前走无线随航，系统将与 iPhone 无线连续互通相机互斥")
                     }
                 }
-                self.phase = updatedSnapshots.contains(where: \.connected) ? .connected : .idle
+                if self.isPortableSession {
+                    self.phase = updatedSnapshots.contains(where: \.connected) ? .connected : .waitingForRetry
+                } else {
+                    self.phase = .idle
+                }
                 self.evaluate()
                 self.onStateChanged()
             }
         }
     }
 
+    func connectPreferredOrFirst(policyOverride: SidecarConnectionPolicy? = nil) {
+        guard activity == .idle, !isRemoteBlocking() else { return }
+        if let preferred = defaults.string(forKey: "preferredDevice"),
+           let target = deviceSnapshots.first(where: { $0.id == preferred && !$0.connected }) {
+            toggleManual(deviceID: target.id, policyOverride: policyOverride)
+            return
+        }
+        if let usbTarget = deviceSnapshots.first(where: { $0.usbAvailable && !$0.connected }) {
+            toggleManual(deviceID: usbTarget.id, policyOverride: policyOverride)
+            return
+        }
+        if let first = deviceSnapshots.first(where: { !$0.connected }) {
+            toggleManual(deviceID: first.id, policyOverride: policyOverride)
+        } else {
+            refreshSnapshotsOnly { [weak self] in
+                guard let self else { return }
+                if let first = self.deviceSnapshots.first(where: { !$0.connected }) {
+                    self.toggleManual(deviceID: first.id, policyOverride: policyOverride)
+                }
+            }
+        }
+    }
+
+    func disconnectAnyConnected() {
+        guard activity == .idle else { return }
+        if let connected = deviceSnapshots.first(where: \.connected) {
+            toggleManual(deviceID: connected.id)
+        }
+    }
+
     private func enterPortable(baseline: Set<CGDirectDisplayID>) {
+        isPortableSession = true
         self.baseline = baseline
         portableSince = Date()
         nextAttempt = .distantPast
@@ -308,7 +384,7 @@ final class PortableSidecarController {
                     }
                     DispatchQueue.main.async {
                         guard let self else { return }
-                        if self.phase == .waitingForDummy {
+                        if self.isPortableSession && self.phase == .waitingForDummy {
                             self.phase = .waitingForRetry
                         }
                         self.evaluate()
@@ -323,6 +399,7 @@ final class PortableSidecarController {
 
     private func leavePortable() {
         stopPortableMonitors()
+        isPortableSession = false
         phase = .idle
         baseline = []
         sidecarDisplay = nil
@@ -354,10 +431,11 @@ final class PortableSidecarController {
     }
 
     private func handleNewUSBiPadAttached(productName: String) {
-        guard isPortableActive, !isRemoteBlocking(), phase != .connecting else { return }
+        guard isPortableSession, !isRemoteBlocking(), activity == .idle else { return }
         guard !deviceSnapshots.contains(where: \.connected) else { return }
         manualDisconnect = false
         loggedWaitingForUSB = false
+        usbAttachedSnapshot = true
         nextAttempt = .distantPast
         fastConnectRetriesRemaining = 3
         Log.write("检测到新 iPad 通过 USB 接入（\(productName)），准备快速建立有线随航")
@@ -397,6 +475,8 @@ final class PortableSidecarController {
         ownedDummyIDs.insert(newDummy.id)
         isAdaptingDummy = true
         let previousDummy = dummy
+        // 修复 Bug 1：先替换主线程上的强引用，确保后台执行 oldRef = nil 时旧占位屏立即下线而不是白等 5 秒
+        self.dummy = newDummy
         Log.write("占位屏自适应 iPad 分辨率：\(targetSpec.descriptionText)")
 
         displayQueue.async { [weak self] in
@@ -405,11 +485,11 @@ final class PortableSidecarController {
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.isAdaptingDummy = false
-                guard self.isPortableActive, self.sidecarDisplay == sidecarID else {
+                guard self.isPortableSession, self.sidecarDisplay == sidecarID else {
+                    if self.dummy === newDummy { self.dummy = nil }
                     self.ownedDummyIDs.remove(newDummy.id)
                     return
                 }
-                self.dummy = newDummy
                 self.dummySpec = targetSpec
                 self.ownedDummyIDs = [newDummy.id]
                 self.lastDummyAdaptDate = Date()
@@ -418,22 +498,33 @@ final class PortableSidecarController {
     }
 
     private func connectAutomatically() {
-        phase = .connecting
-        disconnecting = false
+        activity = .connecting
         let preferred = defaults.string(forKey: "preferredDevice")
         let policy = connectionPolicy
+        let usbMatchedIDs = Set(deviceSnapshots.filter(\.usbAvailable).map(\.id))
         onStateChanged()
 
         sidecarQueue.async { [weak self] in
             let all = SidecarService.devices()
-            let ordered = all.filter { SidecarService.identifier($0) == preferred }
-                + all.filter { SidecarService.identifier($0) != preferred }
+            // 优先上次设备，其次 USB 已匹配的设备，最后其余设备
+            let ordered = all.sorted { lhs, rhs in
+                let lid = SidecarService.identifier(lhs)
+                let rid = SidecarService.identifier(rhs)
+                if (lid == preferred) != (rid == preferred) { return lid == preferred }
+                let lUSB = usbMatchedIDs.contains(lid)
+                let rUSB = usbMatchedIDs.contains(rid)
+                if lUSB != rUSB { return lUSB }
+                return false
+            }
             let outcome = SidecarService.connectFirst(of: ordered, policy: policy, log: { Log.write($0) })
             let updatedSnapshots = SidecarService.deviceSnapshots()
+            let anyUSB = updatedSnapshots.contains(where: \.usbAvailable) || SidecarService.isUSBiPadAttached()
 
             DispatchQueue.main.async {
                 guard let self else { return }
+                self.activity = .idle
                 self.deviceSnapshots = updatedSnapshots
+                self.usbAttachedSnapshot = anyUSB
                 self.activeTransport = updatedSnapshots.first(where: \.connected)?.transport ?? outcome.result.transport
 
                 self.recordAttempt(
@@ -447,20 +538,19 @@ final class PortableSidecarController {
                     self.defaults.set(SidecarService.identifier(connected), forKey: "preferredDevice")
                     Log.write("随航已连接（\(outcome.result.transport.label)）：\(name)")
                     self.notify("随航已连接（\(outcome.result.transport.label)）：\(name)")
-                    self.phase = .connected
+                    if self.isPortableSession { self.phase = .connected }
                 } else if self.fastConnectRetriesRemaining > 0 {
                     self.fastConnectRetriesRemaining -= 1
                     self.nextAttempt = Date() + 0.5
-                    self.phase = .waitingForRetry
+                    if self.isPortableSession { self.phase = .waitingForRetry }
                     self.scheduleFastConnect(delay: 0.55)
                 } else {
-                    // 前 2 分钟每 5 秒重试，之后每 30 秒
                     self.nextAttempt = Date() + (Date().timeIntervalSince(self.portableSince) < 120 ? 5 : 30)
                     Log.write("随航连接失败：\(outcome.result.errorDescription ?? "未知原因")")
                     if self.lastAttempt?.failures == 3 {
                         self.notify("随航已连续 3 次连接失败。请检查：支持数据的 USB-C 线与信任提示，同一 Apple 账户，关闭 Mac 互联网共享和 iPad 个人热点，VPN 允许本地网络。")
                     }
-                    self.phase = .waitingForRetry
+                    if self.isPortableSession { self.phase = .waitingForRetry }
                 }
                 self.evaluate()
                 self.onStateChanged()

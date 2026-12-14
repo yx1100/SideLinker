@@ -23,7 +23,27 @@ struct DisplayPreset: Codable, Hashable, Identifiable, Sendable {
     var logicalHeight: Int { hiDPI ? height / 2 : height }
     var resolutionText: String { "\(width) × \(height)" }
     var badgeText: String { "\(hiDPI ? "HiDPI" : "1x") · \(refreshRate)Hz" }
-    var summary: String { "\(name) · \(resolutionText) (\(badgeText))" }
+    var orientationText: String { height > width ? "竖屏" : "横屏" }
+    var summary: String {
+        let dirSuffix = height > width ? " · 竖屏" : ""
+        return "\(name) · \(resolutionText) (\(badgeText)\(dirSuffix))"
+    }
+
+    /// 按指定横竖屏方向返回对应尺寸的预设；保持 id 不变便于状态对比，仅交换宽高
+    func oriented(portrait: Bool) -> DisplayPreset {
+        let isCurrentlyPortrait = height > width
+        guard isCurrentlyPortrait != portrait else { return self }
+        return DisplayPreset(
+            id: id,
+            name: name,
+            width: height,
+            height: width,
+            hiDPI: hiDPI,
+            refreshRate: refreshRate,
+            ppi: ppi,
+            category: category
+        )
+    }
 
     init(
         id: String,

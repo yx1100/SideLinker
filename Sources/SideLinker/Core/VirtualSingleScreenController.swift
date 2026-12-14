@@ -1,5 +1,5 @@
-import Foundation
 import CoreGraphics
+import Foundation
 
 enum VirtualSingleScreenPolicy {
     static func shouldEnter(enabled: Bool, hasScreen: Bool, needsReapply: Bool) -> Bool {
@@ -7,7 +7,7 @@ enum VirtualSingleScreenPolicy {
     }
 }
 
-/// 虚拟单屏控制器：全部显示配置事务都在独立 displayQueue 上串行执行，完全隔离于 Sidecar 阻塞操作
+/// 虚拟单屏控制器：全部显示配置事务都在独立 displayQueue 上串行执行，支持热切分辨率与横竖屏切换
 @MainActor
 final class VirtualSingleScreenController {
     let displayQueue = DispatchQueue(label: "sidelinker.display")
@@ -18,9 +18,12 @@ final class VirtualSingleScreenController {
     private let prepareForSingleScreen: () -> Set<CGDirectDisplayID>
 
     var isSidecarConnecting: () -> Bool = { false }
+    var isSidecarConnected: () -> Bool = { false }
     var isPortableActive: () -> Bool = { false }
+    var disconnectSidecarForRemote: () -> Void = {}
 
     private var remoteRestore = RemoteRestoreSchedule(grace: 10)
+    private var activeRemoteProviders: Set<String> = []
     private var remoteScreen: VirtualScreen?
     private var remoteNeedsReapply = false
     private var postRestoreGuard: PostRestoreGuard?
@@ -33,12 +36,27 @@ final class VirtualSingleScreenController {
 
     private let customPresetsKey = "customScreenSizes"
     private let selectedPresetKey = "screenSize"
+    private let portraitKey = "virtualScreenPortrait"
     private let autoRestoreKey = "crossDeskAutoRestore"
 
     var isApplied: Bool { remoteScreen != nil || DisplayManager.hasSavedLayout }
 
     var isRestoringLocked: Bool {
         Session.isLocked && !desiredEnabled && isApplied
+    }
+
+    var isPortrait: Bool {
+        get { defaults.bool(forKey: portraitKey) }
+        set {
+            guard isPortrait != newValue else { return }
+            defaults.set(newValue, forKey: portraitKey)
+            let target = effectiveSelectedPreset
+            if desiredEnabled, remoteScreen != nil, activePreset != target {
+                requestHotSwitch(to: target)
+            } else {
+                onStateChanged()
+            }
+        }
     }
 
     var customPresets: [DisplayPreset] {
@@ -61,12 +79,17 @@ final class VirtualSingleScreenController {
         get { DisplayPreset.from(id: defaults.string(forKey: selectedPresetKey), custom: customPresets) }
         set {
             defaults.set(newValue.id, forKey: selectedPresetKey)
-            if desiredEnabled, remoteScreen != nil, activePreset != newValue {
-                requestHotSwitch(to: newValue)
+            let target = newValue.oriented(portrait: isPortrait)
+            if desiredEnabled, remoteScreen != nil, activePreset != target {
+                requestHotSwitch(to: target)
             } else {
                 onStateChanged()
             }
         }
+    }
+
+    var effectiveSelectedPreset: DisplayPreset {
+        selectedPreset.oriented(portrait: isPortrait)
     }
 
     var autoRestoreOnDisconnect: Bool {
@@ -91,7 +114,6 @@ final class VirtualSingleScreenController {
     }
 
     func start() {
-        // 每 2 秒对齐状态：包含恢复被锁屏打断后的解锁重算、断连自动恢复及防系统覆盖分辨率/位置
         timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.tick()
@@ -128,6 +150,40 @@ final class VirtualSingleScreenController {
         onStateChanged()
     }
 
+    func turnOn(presetID: String? = nil, portrait: Bool? = nil) {
+        remoteRestore.cancel()
+        if let presetID {
+            let resolved = DisplayPreset.from(id: presetID, custom: customPresets)
+            defaults.set(resolved.id, forKey: selectedPresetKey)
+        }
+        if let portrait {
+            defaults.set(portrait, forKey: portraitKey)
+        }
+        if !desiredEnabled {
+            desiredEnabled = true
+            tick()
+        } else if remoteScreen != nil {
+            let target = effectiveSelectedPreset
+            if activePreset != target {
+                requestHotSwitch(to: target)
+            }
+        }
+        onStateChanged()
+    }
+
+    func turnOff() {
+        remoteRestore.cancel()
+        guard desiredEnabled || isApplied else { return }
+        desiredEnabled = false
+        pendingSwitchPreset = nil
+        tick()
+        onStateChanged()
+    }
+
+    func toggleOrientation() {
+        isPortrait.toggle()
+    }
+
     func emergencyRestore() {
         Log.write("按下紧急恢复快捷键")
         guard desiredEnabled || isApplied else { return }
@@ -159,11 +215,17 @@ final class VirtualSingleScreenController {
     func handleRemoteSession(_ event: RemoteSessionEvent, provider: String) {
         switch event {
         case .connected:
+            activeRemoteProviders.insert(provider)
             let wasPending = remoteRestore.restoreAt != nil
             remoteRestore.connected()
             if wasPending { Log.write("\(provider) 已重新连接，取消自动恢复") }
         case .disconnected:
+            activeRemoteProviders.remove(provider)
             guard autoRestoreOnDisconnect, desiredEnabled else { return }
+            guard activeRemoteProviders.isEmpty else {
+                Log.write("\(provider) 已断开，但仍有活跃远程会话，暂不恢复物理显示器")
+                return
+            }
             let wasPending = remoteRestore.restoreAt != nil
             remoteRestore.disconnected(remoteEnabled: desiredEnabled, now: Date())
             if !wasPending, remoteRestore.restoreAt != nil {
@@ -228,7 +290,7 @@ final class VirtualSingleScreenController {
 
     private func performHotSwitch(to preset: DisplayPreset) {
         guard let oldScreen = remoteScreen else { return }
-        guard let newScreen = VirtualScreen(preset: preset) else {
+        guard let newScreen = VirtualScreen(preset: preset, avoidingSerial: oldScreen.serialNum) else {
             Log.write("热切换虚拟显示器失败：\(preset.summary)")
             notify("切换虚拟显示器尺寸失败")
             return
@@ -258,14 +320,18 @@ final class VirtualSingleScreenController {
     private func enter() {
         postRestoreGuard = nil
         let existingScreen = remoteNeedsReapply ? remoteScreen : nil
-        let preset = existingScreen == nil ? selectedPreset : (activePreset ?? selectedPreset)
+        let preset = existingScreen == nil ? effectiveSelectedPreset : (activePreset ?? effectiveSelectedPreset)
         let excludedDummyIDs = prepareForSingleScreen()
-        var excludedAll = excludedDummyIDs
+        let sidecarIDs = DisplayManager.sidecarDisplayIDs()
+        if !sidecarIDs.isEmpty || isSidecarConnected() {
+            disconnectSidecarForRemote()
+        }
+
+        // 修复 Bug 3 & P0-2：先采集物理屏快照，彻底排除占位屏和随航虚拟屏 ID
+        var excludedAll = excludedDummyIDs.union(sidecarIDs)
         if let existingID = remoteScreen?.id, existingScreen == nil {
             excludedAll.insert(existingID)
         }
-
-        // 修复 P0-2：先在创建新虚拟屏之前采集物理屏快照，并排除掉所有虚拟/占位屏 ID
         let physicalIDs = DisplayManager.online().filter { !excludedAll.contains($0) }
         let capturedRecords = DisplayManager.captureRecords(of: physicalIDs)
 
@@ -291,12 +357,13 @@ final class VirtualSingleScreenController {
         Log.write("\(existingScreen == nil ? "开启" : "重新应用")单屏显示：\(preset.summary)")
         onStateChanged()
 
+        let excludingOnDisplayQueue = excludedDummyIDs.union(sidecarIDs)
         displayQueue.async { [weak self] in
             let allOff = DisplayManager.enterSingleScreen(
                 screen,
                 preset: preset,
                 preCapturedRecords: capturedRecords,
-                excludingIDs: excludedDummyIDs
+                excludingIDs: excludingOnDisplayQueue
             )
             DispatchQueue.main.async {
                 guard let self else { return }

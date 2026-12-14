@@ -25,11 +25,13 @@ final class AppState {
     var activePreset: DisplayPreset?
     var selectedPreset: DisplayPreset = .standard
     var customPresets: [DisplayPreset] = []
+    var isPortrait = false
     var remoteBusy = false
     var remoteRestoringLocked = false
     var remoteAutoRestore = true
 
     var launchAtLogin = false
+    var preventDisplaySleep = true
     var restoreShortcutAvailable = true
 
     var setAutoConnect: (Bool) -> Void = { _ in }
@@ -37,9 +39,11 @@ final class AppState {
     var toggleSidecar: (String) -> Void = { _ in }
     var toggleRemote: () -> Void = {}
     var setSelectedPreset: (DisplayPreset) -> Void = { _ in }
+    var setPortrait: (Bool) -> Void = { _ in }
     var addCustomPreset: (DisplayPreset) -> Void = { _ in }
     var removeCustomPreset: (String) -> Void = { _ in }
     var setRemoteAutoRestore: (Bool) -> Void = { _ in }
     var setLaunchAtLogin: (Bool) -> Void = { _ in }
+    var setPreventDisplaySleep: (Bool) -> Void = { _ in }
     var showTour: () -> Void = {}
 }

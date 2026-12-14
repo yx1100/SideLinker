@@ -242,16 +242,30 @@ struct SettingsView: View {
                 }
             }
 
+            LabeledContent("屏幕方向") {
+                Picker("屏幕方向", selection: Binding(
+                    get: { state.isPortrait },
+                    set: { state.setPortrait($0) }
+                )) {
+                    Text("横屏").tag(false)
+                    Text("竖屏").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 150)
+                .disabled(state.remoteBusy)
+            }
+
             Toggle(isOn: Binding(get: { state.remoteActive }, set: { _ in state.toggleRemote() })) {
                 Text("虚拟单屏显示")
-                Text(state.activePreset.map { "正在使用：\($0.summary)（切换上方尺寸可即时热切）" }
-                     ?? "停用物理显示器，仅保留一块 \(state.selectedPreset.resolutionText)（\(state.selectedPreset.badgeText)）的虚拟显示器")
+                Text(state.activePreset.map { "正在使用：\($0.summary)（切换上方尺寸或方向可即时热切）" }
+                     ?? "停用物理显示器，仅保留一块 \(state.selectedPreset.oriented(portrait: state.isPortrait).resolutionText)（\(state.selectedPreset.badgeText)）的虚拟显示器")
             }
         } footer: {
             let shortcutHint = state.restoreShortcutAvailable
                 ? "开启期间在 Mac 前按 \(HotKeyManager.shortcutDisplay) 可立即恢复物理显示器。"
                 : "紧急恢复快捷键 \(HotKeyManager.shortcutDisplay) 已被其他应用占用，开启期间请从菜单或设置关闭。"
-            Text("适用于任意远程桌面工具，开启后切尺寸不会点亮物理屏。\(shortcutHint)")
+            Text("适用于任意远程桌面工具，开启后切尺寸或横竖屏不会点亮物理屏。\(shortcutHint)")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -259,13 +273,13 @@ struct SettingsView: View {
 
         Section {
             Toggle(isOn: Binding(get: { state.remoteAutoRestore }, set: { state.setRemoteAutoRestore($0) })) {
-                Text("CrossDesk 断开后自动恢复物理显示器")
-                Text("检测到最后一个控制端断开 10 秒后恢复；期间重新连接会取消恢复")
+                Text("远程断开后自动恢复物理显示器")
+                Text("支持 CrossDesk、macOS 屏幕共享与 RustDesk；最后一个控制端断开 10 秒后恢复，重连会取消恢复")
             }
         } header: {
             Text("远程会话联动")
         } footer: {
-            Text("使用其他远程软件时可通过菜单或快捷键 \(HotKeyManager.shortcutDisplay) 随时开关；使用 CrossDesk 自动恢复时建议关闭其「连接断开后锁屏」。")
+            Text("使用其他远程软件时可通过菜单、命令行或快捷指令随时开关；使用 CrossDesk 自动恢复时建议关闭其「连接断开后锁屏」。")
         }
     }
 
@@ -273,12 +287,16 @@ struct SettingsView: View {
 
     @ViewBuilder private var generalPane: some View {
         Section {
-            heroCard(pane: .general, description: "启动方式、功能介绍和运行日志") { EmptyView() }
+            heroCard(pane: .general, description: "启动方式、防息屏保护、功能介绍和运行日志") { EmptyView() }
         }
         Section {
             Toggle(isOn: Binding(get: { state.launchAtLogin }, set: { state.setLaunchAtLogin($0) })) {
                 Text("登录时启动")
                 Text("开机后自动运行；App 意外退出或无响应时由系统重新拉起，并恢复物理显示器")
+            }
+            Toggle(isOn: Binding(get: { state.preventDisplaySleep }, set: { state.setPreventDisplaySleep($0) })) {
+                Text("随航与虚拟单屏期间防止息屏")
+                Text("避免无屏盲开机随航断连或远程桌面画面因系统息屏而卡住")
             }
         }
         Section("帮助与诊断") {

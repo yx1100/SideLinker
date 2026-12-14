@@ -33,6 +33,23 @@ final class USBiPadMonitor {
         return isAppleiPadDevice(vendorID: vendor, productName: product) ? product : nil
     }
 
+    static func attachediPadNames() -> [String] {
+        guard let matching = IOServiceMatching("IOUSBHostDevice") else { return [] }
+        var iterator: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iterator) == KERN_SUCCESS else {
+            return []
+        }
+        defer { IOObjectRelease(iterator) }
+        var names: [String] = []
+        while case let service = IOIteratorNext(iterator), service != 0 {
+            defer { IOObjectRelease(service) }
+            if let name = readAppleiPadProductName(from: service) {
+                names.append(name)
+            }
+        }
+        return names
+    }
+
     func start() {
         guard !isRunning else { return }
         guard let matching = IOServiceMatching("IOUSBHostDevice"),

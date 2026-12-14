@@ -364,5 +364,94 @@ struct SideLinkerTests {
         )
         #expect(!controller.isPortableActive)
         #expect(!controller.isUSBMonitorRunning)
+        #expect(!controller.isConnecting)
+        #expect(controller.phase == .idle)
+    }
+
+    @Test("Bug 4c: VirtualScreen.stableSerialNumber 在热切同参数时避碰 avoidingSerial")
+    func virtualScreenSerialAvoidsCollisionOnHotSwitch() {
+        let s1 = VirtualScreen.stableSerialNumber(role: .remote, width: 2560, height: 1440, hiDPI: true, refreshRate: 60)
+        let s2 = VirtualScreen.stableSerialNumber(role: .remote, width: 2560, height: 1440, hiDPI: true, refreshRate: 60, avoidingSerial: s1)
+        #expect(s1 != 0)
+        #expect(s2 != 0)
+        #expect(s1 != s2)
+    }
+
+    @Test("增强 1: DisplayPreset 横竖屏方向切换保持 ID 与参数一致")
+    func displayPresetOrientationSwap() {
+        let landscape = DisplayPreset.from(id: "2752x2064")
+        #expect(landscape.width == 2752)
+        #expect(landscape.height == 2064)
+
+        let portrait = landscape.oriented(portrait: true)
+        #expect(portrait.id == landscape.id)
+        #expect(portrait.width == 2064)
+        #expect(portrait.height == 2752)
+        #expect(portrait.oriented(portrait: true) == portrait)
+
+        let restored = portrait.oriented(portrait: false)
+        #expect(restored == landscape)
+    }
+
+    @Test("增强 4: AutomationCommand 解析 sidelinker:// URL 指令与双向往返")
+    func automationCommandURLParsingAndRoundTrip() throws {
+        let onURL = try #require(URL(string: "sidelinker://remote/on?preset=desktop-2k-1x&portrait=1"))
+        #expect(AutomationCommand.parse(url: onURL) == .remoteOn(presetID: "desktop-2k-1x", portrait: true))
+
+        let offURL = try #require(URL(string: "sidelinker://remote/off"))
+        #expect(AutomationCommand.parse(url: offURL) == .remoteOff)
+
+        let toggleURL = try #require(URL(string: "sidelinker://remote/toggle"))
+        #expect(AutomationCommand.parse(url: toggleURL) == .remoteToggle)
+
+        let presetPathURL = try #require(URL(string: "sidelinker://remote/preset/macbook-pro-14"))
+        #expect(AutomationCommand.parse(url: presetPathURL) == .remoteSetPreset(id: "macbook-pro-14"))
+
+        let rotateURL = try #require(URL(string: "sidelinker://remote/rotate"))
+        #expect(AutomationCommand.parse(url: rotateURL) == .remoteRotate)
+
+        let sidecarConnectURL = try #require(URL(string: "sidelinker://sidecar/connect?policy=wired"))
+        #expect(AutomationCommand.parse(url: sidecarConnectURL) == .sidecarConnect(policy: .wiredOnly))
+
+        let sidecarDisconnectURL = try #require(URL(string: "sidelinker://sidecar/disconnect"))
+        #expect(AutomationCommand.parse(url: sidecarDisconnectURL) == .sidecarDisconnect)
+
+        let settingsURL = try #require(URL(string: "sidelinker://settings"))
+        #expect(AutomationCommand.parse(url: settingsURL) == .openSettings)
+
+        // 往返校验
+        let cmd = AutomationCommand.remoteOn(presetID: "2420x1668", portrait: false)
+        #expect(AutomationCommand.parse(url: cmd.toURL()) == cmd)
+
+        // 非法 scheme 或未知路径返回 nil
+        #expect(AutomationCommand.parse(url: URL(string: "https://example.com/remote/on")!) == nil)
+        #expect(AutomationCommand.parse(url: URL(string: "sidelinker://remote/unknown")!) == nil)
+    }
+
+    @Test("增强 5: macOS 屏幕共享 netstat 与 RustDesk 日志解析及多会话调度")
+    @MainActor
+    func screenSharingAndRustDeskParsers() {
+        let idleNetstat = """
+        Active Internet connections (including servers)
+        Proto Recv-Q Send-Q  Local Address          Foreign Address        (state)
+        tcp4       0      0  *.5900                 *.*                    LISTEN
+        tcp6       0      0  *.5900                 *.*                    LISTEN
+        tcp4       0      0  192.168.31.137.59001   192.168.31.10.50123    ESTABLISHED
+        """
+        #expect(!ScreenSharingParser.hasActiveSession(netstatOutput: idleNetstat))
+
+        let activeNetstat = """
+        tcp4       0      0  192.168.31.137.5900    192.168.31.10.50124    ESTABLISHED
+        """
+        #expect(ScreenSharingParser.hasActiveSession(netstatOutput: activeNetstat))
+
+        let activeIPv6Netstat = """
+        tcp6       0      0  fe80::1%en1.5900       fe80::2%en1.50125      ESTABLISHED
+        """
+        #expect(ScreenSharingParser.hasActiveSession(netstatOutput: activeIPv6Netstat))
+
+        var rustDeskParser = RustDeskLogParser()
+        let events = rustDeskParser.append(Data("[INFO] New peer connection from 10.0.0.2\n[INFO] close_session 123\n".utf8))
+        #expect(events == [.connected, .disconnected])
     }
 }

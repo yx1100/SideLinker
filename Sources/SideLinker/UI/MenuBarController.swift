@@ -12,15 +12,20 @@ struct MenuBarSnapshot {
     let remoteBusy: Bool
     let remoteLocked: Bool
     let displayPreset: DisplayPreset
+    let selectedPreset: DisplayPreset
+    let customPresets: [DisplayPreset]
+    let isPortrait: Bool
 }
 
-/// 菜单栏状态项与弹出菜单控制器，适配 macOS 27 及 iPadOS 随航手指触控热区
+/// 菜单栏状态项与弹出菜单控制器，支持快捷切尺寸、横竖屏切换及随航手指触控热区
 @MainActor
 final class MenuBarController: NSObject, NSMenuDelegate {
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let snapshotProvider: () -> MenuBarSnapshot
     private let onToggleSidecar: (String) -> Void
     private let onToggleRemote: () -> Void
+    private let onSelectPreset: (DisplayPreset) -> Void
+    private let onToggleOrientation: () -> Void
     private let onOpenSettings: () -> Void
     private let onWillOpenMenu: () -> Void
     private let isSettingsWindowKey: () -> Bool
@@ -31,6 +36,8 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         snapshotProvider: @escaping () -> MenuBarSnapshot,
         onToggleSidecar: @escaping (String) -> Void,
         onToggleRemote: @escaping () -> Void,
+        onSelectPreset: @escaping (DisplayPreset) -> Void,
+        onToggleOrientation: @escaping () -> Void,
         onOpenSettings: @escaping () -> Void,
         onWillOpenMenu: @escaping () -> Void,
         isSettingsWindowKey: @escaping () -> Bool
@@ -38,6 +45,8 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         self.snapshotProvider = snapshotProvider
         self.onToggleSidecar = onToggleSidecar
         self.onToggleRemote = onToggleRemote
+        self.onSelectPreset = onSelectPreset
+        self.onToggleOrientation = onToggleOrientation
         self.onOpenSettings = onOpenSettings
         self.onWillOpenMenu = onWillOpenMenu
         self.isSettingsWindowKey = isSettingsWindowKey
@@ -91,8 +100,6 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             return ("随航 · \(connected.transport.label)已连接", detail, "ipad.landscape.badge.play")
         }
         switch snapshot.portablePhase {
-        case .connecting:
-            return (snapshot.disconnecting ? "正在断开随航…" : "正在连接随航…", "", "ipad.and.arrow.forward")
         case .waitingForUSB:
             return ("等待 USB 有线连接 iPad", "已开启「仅限有线」保护 iPhone 无线麦", "cable.connector")
         case .waitingForDummy, .waitingForRetry:
@@ -111,17 +118,17 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         refreshIcon(snapshot: snapshot)
 
         let summary = statusSummary(from: snapshot)
-        let statusItem = infoItem(summary.title, detail: summary.detail, symbol: summary.symbol)
-        statusItem.tag = 1
-        menu.addItem(statusItem)
+        let statusRow = infoItem(summary.title, detail: summary.detail, symbol: summary.symbol)
+        statusRow.tag = 1
+        menu.addItem(statusRow)
 
         menu.addItem(.separator())
         let connectedDevice = snapshot.sidecarDevices.first(where: \.connected)
         let sectionTitle: String
-        if snapshot.portablePhase == .connecting {
-            sectionTitle = "随航 · " + (snapshot.disconnecting ? "正在断开…" : "正在连接…")
-        } else if let connectedDevice {
+        if let connectedDevice {
             sectionTitle = "随航 · \(connectedDevice.transport.label)"
+        } else if snapshot.portablePhase != .idle {
+            sectionTitle = "随航 · 便携待命"
         } else {
             sectionTitle = "随航 · 未连接"
         }
@@ -130,7 +137,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         if snapshot.sidecarDevices.isEmpty {
             menu.addItem(infoItem("未发现附近的 iPad"))
         } else {
-            let sidecarLocked = snapshot.portablePhase == .connecting || snapshot.remoteApplied || snapshot.remoteDesired
+            let sidecarLocked = snapshot.remoteApplied || snapshot.remoteDesired
             for device in snapshot.sidecarDevices {
                 let item = NSMenuItem(
                     title: (device.connected ? "断开 " : "连接 ") + device.name,
@@ -166,11 +173,63 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         )
         menu.addItem(toggle)
 
+        let sizeMenuItem = NSMenuItem(title: "屏幕尺寸", action: nil, keyEquivalent: "")
+        sizeMenuItem.tag = 4
+        sizeMenuItem.image = NSImage(systemSymbolName: "aspectratio", accessibilityDescription: nil)
+        sizeMenuItem.subtitle = snapshot.selectedPreset.name
+        sizeMenuItem.isEnabled = !snapshot.remoteBusy
+        sizeMenuItem.submenu = buildPresetsSubmenu(snapshot: snapshot)
+        menu.addItem(sizeMenuItem)
+
+        let rotateItem = NSMenuItem(
+            title: snapshot.isPortrait ? "切换为横屏显示" : "切换为竖屏显示",
+            action: #selector(rotateClicked),
+            keyEquivalent: ""
+        )
+        rotateItem.tag = 3
+        rotateItem.target = self
+        rotateItem.isEnabled = !snapshot.remoteBusy
+        rotateItem.image = NSImage(
+            systemSymbolName: snapshot.isPortrait ? "rectangle.landscape.rotate" : "rectangle.portrait.rotate",
+            accessibilityDescription: nil
+        )
+        menu.addItem(rotateItem)
+
         menu.addItem(.separator())
         let settings = NSMenuItem(title: "设置…", action: #selector(settingsClicked), keyEquivalent: ",")
         settings.target = self
         menu.addItem(settings)
         menu.addItem(NSMenuItem(title: "退出 SideLinker", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+    }
+
+    private func buildPresetsSubmenu(snapshot: MenuBarSnapshot) -> NSMenu {
+        let submenu = NSMenu()
+        for category in [DisplayCategory.ipad, .mac, .iphone] {
+            submenu.addItem(.sectionHeader(title: category.rawValue))
+            for preset in DisplayPreset.builtIn(for: category) {
+                submenu.addItem(makePresetMenuItem(preset, selectedID: snapshot.selectedPreset.id))
+            }
+        }
+        if !snapshot.customPresets.isEmpty {
+            submenu.addItem(.sectionHeader(title: DisplayCategory.custom.rawValue))
+            for preset in snapshot.customPresets {
+                submenu.addItem(makePresetMenuItem(preset, selectedID: snapshot.selectedPreset.id))
+            }
+        }
+        return submenu
+    }
+
+    private func makePresetMenuItem(_ preset: DisplayPreset, selectedID: String) -> NSMenuItem {
+        let item = NSMenuItem(
+            title: "\(preset.name)  \(preset.resolutionText)",
+            action: #selector(presetItemClicked(_:)),
+            keyEquivalent: ""
+        )
+        item.target = self
+        item.representedObject = preset.id
+        item.subtitle = preset.badgeText
+        item.state = preset.id == selectedID ? .on : .off
+        return item
     }
 
     func menuWillOpen(_ menu: NSMenu) {
@@ -203,7 +262,19 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         if let row = menu.item(withTag: 2)?.view as? SwitchRow {
             row.update(on: snapshot.remoteDesired, enabled: true, detail: snapshot.displayPreset.summary)
         }
-        let sidecarLocked = snapshot.portablePhase == .connecting || snapshot.remoteApplied || snapshot.remoteDesired
+        if let rotateItem = menu.item(withTag: 3) {
+            rotateItem.title = snapshot.isPortrait ? "切换为横屏显示" : "切换为竖屏显示"
+            rotateItem.isEnabled = !snapshot.remoteBusy
+            rotateItem.image = NSImage(
+                systemSymbolName: snapshot.isPortrait ? "rectangle.landscape.rotate" : "rectangle.portrait.rotate",
+                accessibilityDescription: nil
+            )
+        }
+        if let sizeMenuItem = menu.item(withTag: 4) {
+            sizeMenuItem.subtitle = snapshot.selectedPreset.name
+            sizeMenuItem.isEnabled = !snapshot.remoteBusy
+        }
+        let sidecarLocked = snapshot.remoteApplied || snapshot.remoteDesired
         for item in menu.items where item.representedObject is String {
             item.isEnabled = !sidecarLocked
         }
@@ -231,6 +302,17 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         onToggleRemote()
     }
 
+    @objc private func presetItemClicked(_ item: NSMenuItem) {
+        guard let id = item.representedObject as? String else { return }
+        let snapshot = snapshotProvider()
+        let preset = DisplayPreset.from(id: id, custom: snapshot.customPresets)
+        onSelectPreset(preset)
+    }
+
+    @objc private func rotateClicked() {
+        onToggleOrientation()
+    }
+
     @objc private func settingsClicked() {
         onOpenSettings()
     }
@@ -247,7 +329,7 @@ private final class SwitchRow: NSView {
         icon = NSImageView(image: NSImage(systemSymbolName: symbol, accessibilityDescription: nil) ?? NSImage())
         name = NSTextField(labelWithString: title)
         sub = detail.map { NSTextField(labelWithString: $0) }
-        super.init(frame: NSRect(x: 0, y: 0, width: 310, height: detail == nil ? 36 : 48))
+        super.init(frame: NSRect(x: 0, y: 0, width: 320, height: detail == nil ? 36 : 48))
         autoresizingMask = .width
 
         icon.contentTintColor = enabled ? .labelColor : .disabledControlTextColor

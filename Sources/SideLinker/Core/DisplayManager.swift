@@ -1,3 +1,4 @@
+import AppKit
 import ColorSync
 import CoreGraphics
 import Foundation
@@ -181,6 +182,18 @@ enum DisplayManager {
     static var hasSavedLayout: Bool { sharedStore.hasSavedLayout }
     static func online() -> [CGDirectDisplayID] { list(CGGetOnlineDisplayList) }
     static func active() -> [CGDirectDisplayID] { list(CGGetActiveDisplayList) }
+
+    @MainActor
+    static func sidecarDisplayIDs() -> Set<CGDirectDisplayID> {
+        var result: Set<CGDirectDisplayID> = []
+        for screen in NSScreen.screens {
+            if screen.localizedName.localizedCaseInsensitiveContains("Sidecar"),
+               let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber {
+                result.insert(CGDirectDisplayID(number.uint32Value))
+            }
+        }
+        return result
+    }
 
     static func displayUUID(of id: CGDirectDisplayID) -> String? {
         guard let uuidRef = CGDisplayCreateUUIDFromDisplayID(id)?.takeRetainedValue() else { return nil }

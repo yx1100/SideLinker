@@ -7,6 +7,7 @@ import UserNotifications
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let defaults = UserDefaults.standard
     private let state = AppState()
+    private let sleepGuard = SleepGuard()
 
     private var remoteController: VirtualSingleScreenController!
     private var portableController: PortableSidecarController!
@@ -14,6 +15,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var hotKeyManager: HotKeyManager!
     private var remoteWatchers: [any RemoteSessionWatcher] = []
     private var sigterm: DispatchSourceSignal?
+    private var screenUnlockObserver: NSObjectProtocol?
+    private var screensWakeObserver: NSObjectProtocol?
+
+    private let preventSleepKey = "preventDisplaySleep"
+    private var preventDisplaySleep: Bool {
+        get { defaults.object(forKey: preventSleepKey) as? Bool ?? true }
+        set {
+            defaults.set(newValue, forKey: preventSleepKey)
+            syncState()
+        }
+    }
 
     private var settingsWindow: NSWindow?
     private var tourWindow: NSWindow?
@@ -24,7 +36,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             exit(0)
         }
 
-        Log.write("启动 v\(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "3.0.0")")
+        Log.write("启动 v\(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "3.2.0")")
         LoginItem.migrate()
         LoginItem.syncExecutablePathIfNeeded()
         HangGuard.start()
@@ -44,12 +56,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         termSource.resume()
         sigterm = termSource
 
-        let crossDesk = CrossDeskLogWatcher()
-        crossDesk.onEvent = { [weak self] event in
-            self?.remoteController.handleRemoteSession(event, provider: crossDesk.providerName)
+        // 监听系统解锁与屏幕唤醒，零延迟执行恢复与随航重连
+        screenUnlockObserver = DistributedNotificationCenter.default().addObserver(
+            forName: NSNotification.Name("com.apple.screenIsUnlocked"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.handleUnlockOrWake(source: "屏幕解锁")
+            }
         }
-        remoteWatchers = [crossDesk]
-        remoteWatchers.forEach { $0.start() }
+        screensWakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.screensDidWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.handleUnlockOrWake(source: "屏幕唤醒")
+            }
+        }
+
+        let watchers: [any RemoteSessionWatcher] = [
+            CrossDeskLogWatcher(),
+            ScreenSharingSessionWatcher(),
+            RustDeskLogWatcher(),
+        ]
+        for watcher in watchers {
+            watcher.onEvent = { [weak self, weak watcher] event in
+                guard let self, let provider = watcher?.providerName else { return }
+                self.remoteController.handleRemoteSession(event, provider: provider)
+            }
+            watcher.start()
+        }
+        remoteWatchers = watchers
 
         remoteController.start()
         portableController.start { [weak self] in
@@ -70,12 +109,59 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return false
     }
 
+    func application(_ application: NSApplication, open urls: [URL]) {
+        for url in urls {
+            guard let command = AutomationCommand.parse(url: url) else {
+                Log.write("忽略未识别的 URL 指令：\(url.absoluteString)")
+                continue
+            }
+            executeAutomationCommand(command)
+        }
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         Log.writeSync("退出")
+        if let screenUnlockObserver {
+            DistributedNotificationCenter.default().removeObserver(screenUnlockObserver)
+            self.screenUnlockObserver = nil
+        }
+        if let screensWakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(screensWakeObserver)
+            self.screensWakeObserver = nil
+        }
         portableController?.stop()
         remoteController?.stop()
         remoteController?.terminateSync()
+        sleepGuard.release()
         Log.flushSync()
+    }
+
+    private func handleUnlockOrWake(source: String) {
+        Log.write("收到\(source)事件，立即同步显示与随航状态")
+        remoteController.tick()
+        portableController.handleScreenUnlocked()
+    }
+
+    private func executeAutomationCommand(_ command: AutomationCommand) {
+        Log.write("执行自动化指令：\(command)")
+        switch command {
+        case .remoteOn(let presetID, let portrait):
+            remoteController.turnOn(presetID: presetID, portrait: portrait)
+        case .remoteOff:
+            remoteController.turnOff()
+        case .remoteToggle:
+            remoteController.toggle()
+        case .remoteSetPreset(let id):
+            remoteController.selectedPreset = DisplayPreset.from(id: id, custom: remoteController.customPresets)
+        case .remoteRotate:
+            remoteController.toggleOrientation()
+        case .sidecarConnect(let policy):
+            portableController.connectPreferredOrFirst(policyOverride: policy)
+        case .sidecarDisconnect:
+            portableController.disconnectAnyConnected()
+        case .openSettings:
+            showSettings()
+        }
     }
 
     private func setupControllers() {
@@ -109,8 +195,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         remoteController.isSidecarConnecting = { [weak self] in
             self?.portableController.isConnecting ?? false
         }
+        remoteController.isSidecarConnected = { [weak self] in
+            self?.portableController.deviceSnapshots.contains(where: \.connected) ?? false
+        }
         remoteController.isPortableActive = { [weak self] in
             self?.portableController.isPortableActive ?? false
+        }
+        remoteController.disconnectSidecarForRemote = { [weak self] in
+            self?.portableController.disconnectConnectedForRemote()
         }
 
         menuBarController = MenuBarController(
@@ -126,7 +218,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         remoteApplied: false,
                         remoteBusy: false,
                         remoteLocked: false,
-                        displayPreset: .standard
+                        displayPreset: .standard,
+                        selectedPreset: .standard,
+                        customPresets: [],
+                        isPortrait: false
                     )
                 }
                 return MenuBarSnapshot(
@@ -139,7 +234,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     remoteApplied: self.remoteController.isApplied,
                     remoteBusy: self.remoteController.busy,
                     remoteLocked: self.remoteController.isRestoringLocked,
-                    displayPreset: self.remoteController.activePreset ?? self.remoteController.selectedPreset
+                    displayPreset: self.remoteController.activePreset ?? self.remoteController.effectiveSelectedPreset,
+                    selectedPreset: self.remoteController.selectedPreset,
+                    customPresets: self.remoteController.customPresets,
+                    isPortrait: self.remoteController.isPortrait
                 )
             },
             onToggleSidecar: { [weak self] id in
@@ -147,6 +245,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             },
             onToggleRemote: { [weak self] in
                 self?.remoteController.toggle()
+            },
+            onSelectPreset: { [weak self] preset in
+                self?.remoteController.selectedPreset = preset
+            },
+            onToggleOrientation: { [weak self] in
+                self?.remoteController.toggleOrientation()
             },
             onOpenSettings: { [weak self] in
                 self?.showSettings()
@@ -180,6 +284,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         state.setSelectedPreset = { [weak self] preset in
             self?.remoteController.selectedPreset = preset
         }
+        state.setPortrait = { [weak self] portrait in
+            self?.remoteController.isPortrait = portrait
+        }
         state.addCustomPreset = { [weak self] preset in
             self?.remoteController.addCustomPreset(preset)
         }
@@ -197,6 +304,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 notify("设置登录时启动失败：\(error.localizedDescription)")
             }
             syncState()
+        }
+        state.setPreventDisplaySleep = { [weak self] on in
+            self?.preventDisplaySleep = on
         }
         state.showTour = { [weak self] in
             self?.showTour()
@@ -216,6 +326,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         assignIfChanged(\.activePreset, remoteController.activePreset)
         assignIfChanged(\.customPresets, remoteController.customPresets)
         assignIfChanged(\.selectedPreset, remoteController.selectedPreset)
+        assignIfChanged(\.isPortrait, remoteController.isPortrait)
         assignIfChanged(
             \.remoteBusy,
             remoteController.busy
@@ -226,7 +337,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         assignIfChanged(\.remoteAutoRestore, remoteController.autoRestoreOnDisconnect)
 
         assignIfChanged(\.launchAtLogin, LoginItem.isEnabled)
+        assignIfChanged(\.preventDisplaySleep, preventDisplaySleep)
         assignIfChanged(\.restoreShortcutAvailable, hotKeyManager.isRegistered)
+
+        let shouldHoldSleep = preventDisplaySleep
+            && (portableController.isPortableSession || remoteController.desiredEnabled || remoteController.isApplied)
+        let sleepReason = (remoteController.desiredEnabled || remoteController.isApplied)
+            ? "SideLinker 虚拟单屏运行中"
+            : "SideLinker 无屏便携随航运行中"
+        sleepGuard.update(shouldHold: shouldHoldSleep, reason: sleepReason)
 
         menuBarController?.refresh()
     }

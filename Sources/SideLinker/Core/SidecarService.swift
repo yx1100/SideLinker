@@ -114,17 +114,32 @@ enum SidecarService {
 
     /// 采集当前设备列表与通道快照（应在后台队列调用，避免主线程阻塞在 XPC）
     static func deviceSnapshots() -> [SidecarDeviceSnapshot] {
+        let allDevices = devices()
         let connectedIDs = Set(connected().map { identifier($0) })
-        let usbAttached = isUSBiPadAttached()
+        let attachedNames = USBiPadMonitor.attachediPadNames()
+        let anriActive = isInterfaceActive("anri0")
+        let globalUSB = anriActive || !attachedNames.isEmpty
         let activeTransport = connectedIDs.isEmpty ? .unknown : detectActiveTransport()
-        return devices().map { device in
+
+        let perDeviceMatches: [Bool] = allDevices.map { device in
+            let deviceName = name(device)
+            return attachedNames.contains { usbName in
+                deviceName.localizedCaseInsensitiveContains(usbName) || usbName.localizedCaseInsensitiveContains(deviceName)
+            }
+        }
+        let hasSpecificMatch = perDeviceMatches.contains(true)
+
+        return zip(allDevices, perDeviceMatches).map { device, matched in
             let id = identifier(device)
             let isConnected = connectedIDs.contains(id)
+            let usbAvailable = allDevices.count <= 1
+                ? globalUSB
+                : (hasSpecificMatch ? matched : globalUSB)
             return SidecarDeviceSnapshot(
                 id: id,
                 name: name(device),
                 connected: isConnected,
-                usbAvailable: usbAttached,
+                usbAvailable: usbAvailable,
                 transport: isConnected ? activeTransport : .unknown
             )
         }
@@ -132,21 +147,7 @@ enum SidecarService {
 
     /// 检查是否有 Apple iPad 通过 USB 数据总线或 USB 伴生网卡接入
     static func isUSBiPadAttached() -> Bool {
-        if isInterfaceActive("anri0") { return true }
-        guard let matching = IOServiceMatching("IOUSBHostDevice") else { return false }
-        var iterator: io_iterator_t = 0
-        guard IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iterator) == KERN_SUCCESS else {
-            return false
-        }
-        defer { IOObjectRelease(iterator) }
-
-        while case let service = IOIteratorNext(iterator), service != 0 {
-            defer { IOObjectRelease(service) }
-            if USBiPadMonitor.readAppleiPadProductName(from: service) != nil {
-                return true
-            }
-        }
-        return false
+        isInterfaceActive("anri0") || !USBiPadMonitor.attachediPadNames().isEmpty
     }
 
     /// 识别当前随航实际使用的传输通道：anri0 活跃优先判定为有线，否则若 llw0 活跃判定为无线

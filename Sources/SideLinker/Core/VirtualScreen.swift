@@ -76,15 +76,17 @@ final class VirtualScreen: @unchecked Sendable {
 
     private static let callbackQueue = DispatchQueue(label: "sidelinker.virtual-display")
     private let display: CGVirtualDisplay
+    let serialNum: UInt32
     var id: CGDirectDisplayID { display.displayID }
 
-    /// 按用途与参数生成稳定的 32 位非零序列号，避免每次重建虚拟屏都被系统视为新显示器而堆积窗口/排列记录
+    /// 按用途与参数生成稳定的 32 位非零序列号；热切换时传入 avoidingSerial 避免同参数虚拟屏撞号
     static func stableSerialNumber(
         role: Role,
         width: UInt32,
         height: UInt32,
         hiDPI: Bool,
-        refreshRate: Int
+        refreshRate: Int,
+        avoidingSerial: UInt32? = nil
     ) -> UInt32 {
         let seed = "role=\(role.rawValue);w=\(width);h=\(height);hiDPI=\(hiDPI ? 1 : 0);hz=\(refreshRate)"
         var hash: UInt32 = 2_166_136_261
@@ -92,10 +94,20 @@ final class VirtualScreen: @unchecked Sendable {
             hash ^= UInt32(byte)
             hash &*= 16_777_619
         }
-        return hash == 0 ? 1 : hash
+        let candidate: UInt32 = hash == 0 ? 1 : hash
+        if let avoidingSerial, candidate == avoidingSerial {
+            let adjusted = candidate ^ 1
+            return adjusted == 0 ? 2 : adjusted
+        }
+        return candidate
     }
 
-    convenience init?(preset: DisplayPreset, name: String = "SideLinker 虚拟显示器", role: Role = .remote) {
+    convenience init?(
+        preset: DisplayPreset,
+        name: String = "SideLinker 虚拟显示器",
+        role: Role = .remote,
+        avoidingSerial: UInt32? = nil
+    ) {
         self.init(
             name: name,
             width: UInt32(preset.width),
@@ -106,7 +118,8 @@ final class VirtualScreen: @unchecked Sendable {
             ),
             hiDPI: preset.hiDPI,
             refreshRate: preset.refreshRate,
-            role: role
+            role: role,
+            avoidingSerial: avoidingSerial
         )
     }
 
@@ -149,8 +162,17 @@ final class VirtualScreen: @unchecked Sendable {
         sizeInMillimeters: CGSize,
         hiDPI: Bool = true,
         refreshRate: Int = 60,
-        role: Role = .remote
+        role: Role = .remote,
+        avoidingSerial: UInt32? = nil
     ) {
+        let resolvedSerial = Self.stableSerialNumber(
+            role: role,
+            width: width,
+            height: height,
+            hiDPI: hiDPI,
+            refreshRate: refreshRate,
+            avoidingSerial: avoidingSerial
+        )
         let descriptor = CGVirtualDisplayDescriptor()
         descriptor.setDispatchQueue(Self.callbackQueue)
         descriptor.name = name
@@ -159,13 +181,7 @@ final class VirtualScreen: @unchecked Sendable {
         descriptor.sizeInMillimeters = sizeInMillimeters
         descriptor.vendorID = 0x5344
         descriptor.productID = role.rawValue
-        descriptor.serialNum = Self.stableSerialNumber(
-            role: role,
-            width: width,
-            height: height,
-            hiDPI: hiDPI,
-            refreshRate: refreshRate
-        )
+        descriptor.serialNum = resolvedSerial
         guard let display = CGVirtualDisplay(descriptor: descriptor) else { return nil }
 
         let primarySettings = Self.makeSettings(width: width, height: height, hiDPI: hiDPI, refreshRate: refreshRate)
@@ -176,6 +192,7 @@ final class VirtualScreen: @unchecked Sendable {
             let fallbackSettings = Self.makeSettings(width: width, height: height, hiDPI: hiDPI, refreshRate: 60)
             guard display.apply(fallbackSettings) else { return nil }
         }
+        self.serialNum = resolvedSerial
         self.display = display
     }
 

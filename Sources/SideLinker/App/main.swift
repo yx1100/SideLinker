@@ -1,6 +1,28 @@
 import AppKit
 
-// 带命令时作为命令行工具运行（调试、排查用），否则启动菜单栏 App
+private func loadCustomPresets() -> [DisplayPreset] {
+    guard let data = UserDefaults.standard.data(forKey: "customScreenSizes"),
+          let decoded = try? JSONDecoder().decode([DisplayPreset].self, from: data) else {
+        return []
+    }
+    return decoded
+}
+
+private func openAutomationURL(_ command: AutomationCommand) -> Int32 {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+    process.arguments = [command.toURL().absoluteString]
+    do {
+        try process.run()
+        process.waitUntilExit()
+        return process.terminationStatus
+    } catch {
+        print("调度指令失败：\(error.localizedDescription)")
+        return 1
+    }
+}
+
+// 带命令时作为命令行工具运行（调试、远程脚本与自动化用），否则启动菜单栏 App
 let arguments = Array(CommandLine.arguments.dropFirst())
 switch arguments.first {
 case "devices":
@@ -43,6 +65,55 @@ case "disconnect":
     }
     print("⚠️ 断开失败：\(results.compactMap(\.errorDescription).first ?? "超时")")
     exit(1)
+case "remote":
+    let subArgs = Array(arguments.dropFirst())
+    let subcommand = subArgs.first?.lowercased()
+    let custom = loadCustomPresets()
+    switch subcommand {
+    case "presets":
+        for category in [DisplayCategory.ipad, .mac, .iphone] {
+            print("[\(category.rawValue)]")
+            for preset in DisplayPreset.builtIn(for: category) {
+                print("  \(preset.id)\t\(preset.name)\t\(preset.resolutionText) (\(preset.badgeText))")
+            }
+        }
+        if !custom.isEmpty {
+            print("[自定义]")
+            for preset in custom {
+                print("  \(preset.id)\t\(preset.name)\t\(preset.resolutionText) (\(preset.badgeText))")
+            }
+        }
+        exit(0)
+    case "status":
+        let active = DisplayManager.hasSavedLayout
+        let selected = DisplayPreset.from(id: UserDefaults.standard.string(forKey: "screenSize"), custom: custom)
+        let portrait = UserDefaults.standard.bool(forKey: "virtualScreenPortrait")
+        let effective = selected.oriented(portrait: portrait)
+        print("虚拟单屏：\(active ? "已开启" : "已关闭")")
+        print("已选预设：\(effective.summary) [\(effective.id)]")
+        print("方向：\(portrait ? "竖屏" : "横屏")")
+        exit(0)
+    case "on":
+        let flags = Set(subArgs.dropFirst())
+        let portrait: Bool? = flags.contains("--portrait") ? true : (flags.contains("--landscape") ? false : nil)
+        let presetID = subArgs.dropFirst().first(where: { !$0.hasPrefix("--") })
+        exit(openAutomationURL(.remoteOn(presetID: presetID, portrait: portrait)))
+    case "off":
+        exit(openAutomationURL(.remoteOff))
+    case "toggle":
+        exit(openAutomationURL(.remoteToggle))
+    case "preset":
+        guard let presetID = subArgs.dropFirst().first, !presetID.isEmpty else {
+            print("用法：SideLinker remote preset <preset-id>")
+            exit(1)
+        }
+        exit(openAutomationURL(.remoteSetPreset(id: presetID)))
+    case "rotate":
+        exit(openAutomationURL(.remoteRotate))
+    default:
+        print("用法：SideLinker remote [presets|status|on [id] [--portrait|--landscape]|off|toggle|preset <id>|rotate]")
+        exit(1)
+    }
 default:
     MainActor.assumeIsolated {
         let delegate = AppDelegate()

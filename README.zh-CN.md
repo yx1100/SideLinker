@@ -8,7 +8,7 @@
 |---|---|---|
 | 便携有线随航 | Mac 未连接任何物理显示器 | 仅在无物理屏时启用 IOKit USB iPad 接入监听（有物理屏时零监听），新 iPad 插线 1 秒内自动发起有线随航，占位屏自适应所连 iPad 真实分辨率（默认「仅限有线」保护 iPhone 无线连续互通相机麦克风） |
 | 桌面随航 | Mac 已连接物理显示器 | 不做干扰，可随时从菜单或设置手动连接/断开 iPad |
-| 多设备虚拟单屏 | 需要只保留一块虚拟显示器时 | 开启「虚拟单屏显示」停用所有物理显示器，创建匹配电脑 / iPad / iPhone 尺寸的虚拟屏（支持 HiDPI / 1x 与 60/120Hz，开启期间可热切尺寸）；手动关闭或 CrossDesk 最后控制端断开 10 秒后无损恢复原布局 |
+| 多设备虚拟单屏 | 需要只保留一块虚拟显示器时 | 开启「虚拟单屏显示」停用所有物理显示器，创建匹配电脑 / iPad / iPhone 尺寸的虚拟屏（支持 HiDPI / 1x、60/120Hz、横竖屏与菜单栏热切尺寸）；手动关闭或 CrossDesk / macOS 屏幕共享 / RustDesk 断开 10 秒后无损恢复原布局 |
 
 基于 macOS 原生能力（`SidecarCore`、`CGVirtualDisplay`、`NavigationSplitView` Liquid Glass）实现，无第三方依赖。
 
@@ -47,14 +47,14 @@ App 会自动构建并安装到 `/Applications/SideLinker.app` 启动。`./build
 
 - 顶部状态行实时展示当前通道（例如「随航 · 有线 USB 已连接」或「等待 USB 有线连接 iPad」）
 - 「随航」一组列出附近的 iPad 与 USB 就绪状态，点击即可连接或断开
-- 「虚拟显示」一组提供触控友好的「虚拟单屏显示」滑动开关
+- 「虚拟显示」一组提供触控友好的「虚拟单屏显示」滑动开关，以及「屏幕尺寸 ▸」和「切换为竖屏/横屏显示」快捷热切项
 - 「设置…」打开 Liquid Glass 设置窗口
 
 **设置窗口**
 
 - **随航**：支持切换「仅限有线（推荐）」与「优先有线，无有线时回退无线」策略；查看附近 iPad、USB 状态、上次连接尝试与详细报错；开启无屏自动连接，以及完整的 Apple 官方随航与盲开机条件说明
-- **虚拟单屏**：按 Mac / 电脑、iPad、iPhone 分组选择或自定义虚拟显示器（支持 HiDPI 2x / 原生 1x 与 60/120Hz），开启期间直接切换尺寸不会唤醒物理显示器；可配置 CrossDesk 断连 10 秒后自动恢复
-- **通用**：登录时启动、功能介绍、在「控制台」中打开运行日志
+- **虚拟单屏**：按 Mac / 电脑、iPad、iPhone 分组选择或自定义虚拟显示器（支持 HiDPI 2x / 原生 1x 与 60/120Hz），支持切换横屏 / 竖屏，开启期间直接切换尺寸或方向不会唤醒物理显示器；可配置 CrossDesk、macOS 屏幕共享、RustDesk 断连 10 秒后自动恢复
+- **通用**：登录时启动、随航与虚拟单屏防息屏保护（并监听屏幕解锁零延迟恢复/重连）、功能介绍、在「控制台」中打开运行日志
 
 ## 使用前准备
 
@@ -75,7 +75,9 @@ App 会自动构建并安装到 `/Applications/SideLinker.app` 启动。`./build
 /Applications/SideLinker.app/Contents/MacOS/SideLinker devices
 ```
 
-另有 `connect [设备名] [--wireless]`、`disconnect [设备名]`。
+- 随航命令：`connect [设备名] [--wireless]`、`disconnect [设备名]`
+- 虚拟单屏命令：`remote presets`、`remote status`、`remote on [preset-id] [--portrait|--landscape]`、`remote off`、`remote toggle`、`remote preset <id>`、`remote rotate`
+- URL Scheme & 快捷指令：支持 `sidelinker://remote/on`、`sidelinker://remote/off`、`sidelinker://remote/toggle`、`sidelinker://remote/rotate`、`sidelinker://sidecar/connect` 及原生快捷指令动作
 
 ## 致谢
 
