@@ -303,4 +303,66 @@ struct SideLinkerTests {
         #expect(FileManager.default.fileExists(atPath: logURL.path))
         #expect(FileManager.default.fileExists(atPath: oldURL.path))
     }
+
+    @Test("USBiPadMonitor 仅匹配 Apple iPad 设备并排除 iPhone 与 Hub")
+    func usbIpadDeviceMatchingFiltersNonIPads() {
+        #expect(USBiPadMonitor.isAppleiPadDevice(vendorID: 0x05ac, productName: "iPad"))
+        #expect(USBiPadMonitor.isAppleiPadDevice(vendorID: 0x05ac, productName: "iPad Pro"))
+        #expect(!USBiPadMonitor.isAppleiPadDevice(vendorID: 0x05ac, productName: "iPhone"))
+        #expect(!USBiPadMonitor.isAppleiPadDevice(vendorID: 0x05ac, productName: "USB3.1 Hub"))
+        #expect(!USBiPadMonitor.isAppleiPadDevice(vendorID: 0x1a40, productName: "iPad"))
+        #expect(!USBiPadMonitor.isAppleiPadDevice(vendorID: nil, productName: "iPad"))
+        #expect(!USBiPadMonitor.isAppleiPadDevice(vendorID: 0x05ac, productName: nil))
+    }
+
+    @Test("DummyDisplaySpec 自适应匹配不同型号 iPad 分辨率并处理奇数像素与尺寸兜底")
+    func dummyDisplaySpecMatchesVariousIPadsAndRoundsOddPixels() throws {
+        let pro13Mode = DisplayModeSnapshot(id: 1, width: 1376, height: 1032, pixelWidth: 2752, pixelHeight: 2064, refreshMilliHz: 120_000)
+        let pro13Spec = try #require(DummyDisplaySpec.matching(mode: pro13Mode, physicalSizeMM: CGSize(width: 264, height: 198)))
+        #expect(pro13Spec.pixelWidth == 2752)
+        #expect(pro13Spec.pixelHeight == 2064)
+        #expect(pro13Spec.hiDPI)
+        #expect(pro13Spec.refreshRate == 120)
+        #expect(pro13Spec.sizeInMillimeters == CGSize(width: 264, height: 198))
+
+        // 开侧边栏时分辨率微调（2648x1986）
+        let sidebarMode = DisplayModeSnapshot(id: 8, width: 1324, height: 993, pixelWidth: 2648, pixelHeight: 1986, refreshMilliHz: 60_000)
+        let sidebarSpec = try #require(DummyDisplaySpec.matching(mode: sidebarMode, physicalSizeMM: CGSize(width: 254, height: 190)))
+        #expect(sidebarSpec.pixelWidth == 2648)
+        #expect(sidebarSpec.pixelHeight == 1986)
+        #expect(!sidebarSpec.matchesResolution(pro13Spec))
+
+        // iPad mini（物理尺寸无效时按 264 PPI 兜底）
+        let miniMode = DisplayModeSnapshot(id: 2, width: 1133, height: 744, pixelWidth: 2266, pixelHeight: 1488, refreshMilliHz: 60_000)
+        let miniSpec = try #require(DummyDisplaySpec.matching(mode: miniMode, physicalSizeMM: .zero))
+        #expect(miniSpec.pixelWidth == 2266)
+        #expect(miniSpec.pixelHeight == 1488)
+        #expect(miniSpec.sizeInMillimeters.width > 200)
+
+        // 奇数像素向下取偶
+        let oddMode = DisplayModeSnapshot(id: 3, width: 1000, height: 750, pixelWidth: 2001, pixelHeight: 1501, refreshMilliHz: 60_000)
+        let oddSpec = try #require(DummyDisplaySpec.matching(mode: oddMode, physicalSizeMM: .zero))
+        #expect(oddSpec.pixelWidth == 2000)
+        #expect(oddSpec.pixelHeight == 1500)
+
+        // 过小无效模式返回 nil
+        let tinyMode = DisplayModeSnapshot(id: 4, width: 320, height: 240, pixelWidth: 320, pixelHeight: 240, refreshMilliHz: 60_000)
+        #expect(DummyDisplaySpec.matching(mode: tinyMode, physicalSizeMM: .zero) == nil)
+    }
+
+    @Test("有物理显示器（非便携态）下不会启动 USB iPad 监听")
+    @MainActor
+    func usbMonitorNotRunningWhenIdle() {
+        let (defaults, suiteName) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let controller = PortableSidecarController(
+            defaults: defaults,
+            displayQueue: DispatchQueue(label: "test.display"),
+            notify: { _ in },
+            onStateChanged: {}
+        )
+        #expect(!controller.isPortableActive)
+        #expect(!controller.isUSBMonitorRunning)
+    }
 }

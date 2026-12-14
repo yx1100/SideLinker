@@ -289,6 +289,39 @@ enum DisplayManager {
         }
     }
 
+    /// 读取已连接 iPad 随航显示器的真实像素模式与物理尺寸，用于占位屏自适应对齐
+    static func readDummySpec(for displayID: CGDirectDisplayID) -> DummyDisplaySpec? {
+        guard let mode = DisplayModeSnapshot(mode: CGDisplayCopyDisplayMode(displayID)) else { return nil }
+        let sizeMM = CGDisplayScreenSize(displayID)
+        return DummyDisplaySpec.matching(mode: mode, physicalSizeMM: sizeMM)
+    }
+
+    /// 激活自适应占位屏、配置到与 iPad 一致的模式并设为 iPad 镜像，随后释放旧占位屏
+    static func activateAndMirrorDummy(
+        _ newDummy: VirtualScreen,
+        spec: DummyDisplaySpec,
+        of masterID: CGDirectDisplayID,
+        releasing oldDummy: inout VirtualScreen?
+    ) {
+        let oldID = oldDummy?.id
+        wait(5) { active().contains(newDummy.id) }
+        let preset = spec.asPreset()
+        configure(label: "对齐自适应占位屏") { config in
+            var status: CGError = .success
+            if let mode = preferredMode(of: newDummy.id, preset: preset) {
+                let err = CGConfigureDisplayWithDisplayMode(config, newDummy.id, mode, nil)
+                if err != .success { status = err }
+            }
+            let mirrorErr = CGConfigureDisplayMirrorOfDisplay(config, newDummy.id, masterID)
+            if mirrorErr != .success { status = mirrorErr }
+            return status
+        }
+        if let oldID {
+            oldDummy = nil
+            wait(5) { !online().contains(oldID) }
+        }
+    }
+
     static func shouldDeferRestore(savedIDs: [CGDirectDisplayID], onlineIDs: [CGDirectDisplayID], isLocked: Bool) -> Bool {
         isLocked && !Set(savedIDs).isSubset(of: onlineIDs)
     }

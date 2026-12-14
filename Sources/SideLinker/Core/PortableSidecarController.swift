@@ -2,7 +2,7 @@ import AppKit
 import CoreGraphics
 import Foundation
 
-/// 便携随航控制器：在独立 sidecarQueue 上执行 Sidecar XPC，绝不堵塞显示器恢复与 App 退出
+/// 便携随航控制器：仅在无物理显示器时启用 USB iPad 接入监听与占位屏，有物理屏时不常驻 USB 监测
 @MainActor
 final class PortableSidecarController {
     enum Phase: Equatable {
@@ -28,20 +28,28 @@ final class PortableSidecarController {
 
     private var baseline: Set<CGDirectDisplayID> = []
     private var dummy: VirtualScreen?
+    private var dummySpec: DummyDisplaySpec = .initial
+    private var ownedDummyIDs: Set<CGDirectDisplayID> = []
+    private var isAdaptingDummy = false
+    private var lastDummyAdaptDate = Date.distantPast
     private var sidecarDisplay: CGDirectDisplayID?
     private var portableSince = Date()
     private var nextAttempt = Date.distantPast
     private var manualDisconnect = false
     private var loggedWaitingForUSB = false
+    private var fastConnectRetriesRemaining = 0
     private var isRemoteBlocking: () -> Bool = { false }
 
+    private var usbMonitor: USBiPadMonitor?
+    private var portableTimer: Timer?
+    private var fastConnectWorkItem: DispatchWorkItem?
     private var displayObserverWorkItem: DispatchWorkItem?
     private var wakeObserver: NSObjectProtocol?
-    private var fallbackTimer: Timer?
     private var isRefreshingSnapshots = false
 
     var isConnecting: Bool { phase == .connecting }
     var isPortableActive: Bool { phase != .idle }
+    var isUSBMonitorRunning: Bool { usbMonitor?.isRunning ?? false }
     var dummyDisplayID: CGDirectDisplayID? { dummy?.id }
 
     var autoEnabled: Bool {
@@ -77,6 +85,9 @@ final class PortableSidecarController {
         self.displayQueue = displayQueue
         self.notify = notify
         self.onStateChanged = onStateChanged
+        self.usbMonitor = USBiPadMonitor { [weak self] productName in
+            self?.handleNewUSBiPadAttached(productName: productName)
+        }
     }
 
     func start(isRemoteBlocking: @escaping () -> Bool) {
@@ -92,17 +103,13 @@ final class PortableSidecarController {
                 self?.refreshAndEvaluate()
             }
         }
-        fallbackTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                self?.refreshAndEvaluate()
-            }
-        }
         refreshAndEvaluate()
     }
 
     func stop() {
-        fallbackTimer?.invalidate()
-        fallbackTimer = nil
+        stopPortableMonitors()
+        displayObserverWorkItem?.cancel()
+        displayObserverWorkItem = nil
         if let wakeObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
             self.wakeObserver = nil
@@ -136,9 +143,9 @@ final class PortableSidecarController {
         }
     }
 
-    /// 切换虚拟单屏前调用：清除便携模式并返回需要排除并等待下线的占位屏 ID
+    /// 切换虚拟单屏前调用：清除便携模式及 USB 监听，并返回需要排除并等待下线的全部占位屏 ID
     func leaveForRemote() -> Set<CGDirectDisplayID> {
-        let excluded: Set<CGDirectDisplayID> = dummy.map { [$0.id] } ?? []
+        let excluded = ownedDummyIDs
         leavePortable()
         return excluded
     }
@@ -147,7 +154,7 @@ final class PortableSidecarController {
         guard !isRemoteBlocking(), phase != .connecting, phase != .waitingForDummy else { return }
 
         let sidecarOn = deviceSnapshots.contains(where: \.connected)
-        let displays = Set(DisplayManager.online()).subtracting([dummy?.id].compactMap { $0 })
+        let displays = Set(DisplayManager.online()).subtracting(ownedDummyIDs)
 
         if manualDisconnect {
             if isPortableActive { leavePortable() }
@@ -167,18 +174,25 @@ final class PortableSidecarController {
         if sidecarOn {
             if !extra.isEmpty {
                 if sidecarDisplay == nil && extra.count == 1, let id = extra.first {
-                    // 随航刚连上：记录随航显示器 ID；使用 4:3 占位屏镜像作为系统保活
+                    // 随航刚连上：先读取 iPad 实际分辨率与物理尺寸，再让占位屏自适应对齐并镜像
                     sidecarDisplay = id
                     phase = .connected
-                    if let dummyID = dummy?.id {
-                        displayQueue.async { DisplayManager.mirror(dummyID, of: id) }
-                    }
+                    fastConnectRetriesRemaining = 0
+                    let targetSpec = DisplayManager.readDummySpec(for: id)
+                    adaptDummy(to: id, targetSpec: targetSpec)
                 } else {
-                    // 有新的物理显示器接入（含同时连入多块的边界情况），立即退出便携模式
+                    // 有新的物理显示器接入（含同时连入多块的边界情况），立即退出便携模式并关闭 USB 监听
                     leavePortable()
                 }
             } else {
                 phase = .connected
+                if let id = sidecarDisplay,
+                   !isAdaptingDummy,
+                   Date().timeIntervalSince(lastDummyAdaptDate) > 3,
+                   let targetSpec = DisplayManager.readDummySpec(for: id),
+                   !targetSpec.matchesResolution(dummySpec) {
+                    adaptDummy(to: id, targetSpec: targetSpec)
+                }
             }
             onStateChanged()
             return
@@ -228,6 +242,8 @@ final class PortableSidecarController {
         phase = .connecting
         disconnecting = wasConnected
         manualDisconnect = wasConnected
+        fastConnectRetriesRemaining = 0
+        fastConnectWorkItem?.cancel()
         Log.write("手动\(wasConnected ? "断开" : "连接")随航：\(name)")
         onStateChanged()
 
@@ -274,20 +290,15 @@ final class PortableSidecarController {
         portableSince = Date()
         nextAttempt = .distantPast
         loggedWaitingForUSB = false
+        dummySpec = .initial
+        startPortableMonitors()
 
         if !defaults.bool(forKey: "noDummy") {
-            // 使用 4:3 尺寸占位屏，镜像到 iPad 时避免 16:9 比例失真
-            let created = VirtualScreen(
-                name: "SideLinker 占位屏",
-                width: 2048,
-                height: 1536,
-                ppi: 132,
-                hiDPI: false,
-                refreshRate: 60,
-                role: .dummy
-            )
+            let initialSpec = DummyDisplaySpec.initial
+            let created = VirtualScreen(name: "SideLinker 占位屏", spec: initialSpec, role: .dummy)
             dummy = created
             if let dummyID = created?.id {
+                ownedDummyIDs.insert(dummyID)
                 phase = .waitingForDummy
                 onStateChanged()
                 displayQueue.async { [weak self] in
@@ -311,11 +322,99 @@ final class PortableSidecarController {
     }
 
     private func leavePortable() {
+        stopPortableMonitors()
         phase = .idle
         baseline = []
         sidecarDisplay = nil
         dummy = nil
+        dummySpec = .initial
+        ownedDummyIDs.removeAll()
+        isAdaptingDummy = false
         loggedWaitingForUSB = false
+        fastConnectRetriesRemaining = 0
+    }
+
+    private func startPortableMonitors() {
+        usbMonitor?.start()
+        if portableTimer == nil {
+            portableTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+                Task { @MainActor in
+                    self?.refreshAndEvaluate()
+                }
+            }
+        }
+    }
+
+    private func stopPortableMonitors() {
+        usbMonitor?.stop()
+        portableTimer?.invalidate()
+        portableTimer = nil
+        fastConnectWorkItem?.cancel()
+        fastConnectWorkItem = nil
+    }
+
+    private func handleNewUSBiPadAttached(productName: String) {
+        guard isPortableActive, !isRemoteBlocking(), phase != .connecting else { return }
+        guard !deviceSnapshots.contains(where: \.connected) else { return }
+        manualDisconnect = false
+        loggedWaitingForUSB = false
+        nextAttempt = .distantPast
+        fastConnectRetriesRemaining = 3
+        Log.write("检测到新 iPad 通过 USB 接入（\(productName)），准备快速建立有线随航")
+        scheduleFastConnect(delay: 0.3)
+    }
+
+    private func scheduleFastConnect(delay: TimeInterval) {
+        fastConnectWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            self?.refreshAndEvaluate()
+        }
+        fastConnectWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+    }
+
+    private func adaptDummy(to sidecarID: CGDirectDisplayID, targetSpec: DummyDisplaySpec?) {
+        guard !defaults.bool(forKey: "noDummy") else { return }
+        guard let targetSpec else {
+            if let dummyID = dummy?.id {
+                displayQueue.async { DisplayManager.mirror(dummyID, of: sidecarID) }
+            }
+            return
+        }
+        if let existingDummy = dummy, targetSpec.matchesResolution(dummySpec) {
+            let dummyID = existingDummy.id
+            displayQueue.async { DisplayManager.mirror(dummyID, of: sidecarID) }
+            return
+        }
+        guard !isAdaptingDummy else { return }
+        guard let newDummy = VirtualScreen(name: "SideLinker 占位屏", spec: targetSpec, role: .dummy) else {
+            if let dummyID = dummy?.id {
+                displayQueue.async { DisplayManager.mirror(dummyID, of: sidecarID) }
+            }
+            return
+        }
+
+        ownedDummyIDs.insert(newDummy.id)
+        isAdaptingDummy = true
+        let previousDummy = dummy
+        Log.write("占位屏自适应 iPad 分辨率：\(targetSpec.descriptionText)")
+
+        displayQueue.async { [weak self] in
+            var oldRef: VirtualScreen? = previousDummy
+            DisplayManager.activateAndMirrorDummy(newDummy, spec: targetSpec, of: sidecarID, releasing: &oldRef)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.isAdaptingDummy = false
+                guard self.isPortableActive, self.sidecarDisplay == sidecarID else {
+                    self.ownedDummyIDs.remove(newDummy.id)
+                    return
+                }
+                self.dummy = newDummy
+                self.dummySpec = targetSpec
+                self.ownedDummyIDs = [newDummy.id]
+                self.lastDummyAdaptDate = Date()
+            }
+        }
     }
 
     private func connectAutomatically() {
@@ -336,8 +435,6 @@ final class PortableSidecarController {
                 guard let self else { return }
                 self.deviceSnapshots = updatedSnapshots
                 self.activeTransport = updatedSnapshots.first(where: \.connected)?.transport ?? outcome.result.transport
-                // 前 2 分钟每 5 秒重试，之后每 30 秒
-                self.nextAttempt = Date() + (Date().timeIntervalSince(self.portableSince) < 120 ? 5 : 30)
 
                 self.recordAttempt(
                     ok: outcome.device != nil,
@@ -345,12 +442,20 @@ final class PortableSidecarController {
                     errorMessage: outcome.result.errorDescription
                 )
                 if let connected = outcome.device {
+                    self.fastConnectRetriesRemaining = 0
                     let name = SidecarService.name(connected)
                     self.defaults.set(SidecarService.identifier(connected), forKey: "preferredDevice")
                     Log.write("随航已连接（\(outcome.result.transport.label)）：\(name)")
                     self.notify("随航已连接（\(outcome.result.transport.label)）：\(name)")
                     self.phase = .connected
+                } else if self.fastConnectRetriesRemaining > 0 {
+                    self.fastConnectRetriesRemaining -= 1
+                    self.nextAttempt = Date() + 0.5
+                    self.phase = .waitingForRetry
+                    self.scheduleFastConnect(delay: 0.55)
                 } else {
+                    // 前 2 分钟每 5 秒重试，之后每 30 秒
+                    self.nextAttempt = Date() + (Date().timeIntervalSince(self.portableSince) < 120 ? 5 : 30)
                     Log.write("随航连接失败：\(outcome.result.errorDescription ?? "未知原因")")
                     if self.lastAttempt?.failures == 3 {
                         self.notify("随航已连续 3 次连接失败。请检查：支持数据的 USB-C 线与信任提示，同一 Apple 账户，关闭 Mac 互联网共享和 iPad 个人热点，VPN 允许本地网络。")

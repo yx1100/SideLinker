@@ -17,6 +17,9 @@ final class VirtualSingleScreenController {
     private let onStateChanged: () -> Void
     private let prepareForSingleScreen: () -> Set<CGDirectDisplayID>
 
+    var isSidecarConnecting: () -> Bool = { false }
+    var isPortableActive: () -> Bool = { false }
+
     private var remoteRestore = RemoteRestoreSchedule(grace: 10)
     private var remoteScreen: VirtualScreen?
     private var remoteNeedsReapply = false
@@ -169,7 +172,9 @@ final class VirtualSingleScreenController {
         }
     }
 
-    func tick(sidecarConnecting: Bool = false, portableActive: Bool = false) {
+    func tick(sidecarConnecting: Bool? = nil, portableActive: Bool? = nil) {
+        let effectiveSidecarConnecting = sidecarConnecting ?? isSidecarConnecting()
+        let effectivePortableActive = portableActive ?? isPortableActive()
         let now = Date()
         if remoteRestore.due(now: now), desiredEnabled {
             desiredEnabled = false
@@ -188,13 +193,13 @@ final class VirtualSingleScreenController {
             hasScreen: remoteScreen != nil,
             needsReapply: remoteNeedsReapply
         ) {
-            if !sidecarConnecting { enter() }
+            if !effectiveSidecarConnecting { enter() }
         } else if desiredEnabled, let targetPreset = pendingSwitchPreset, remoteScreen != nil {
             pendingSwitchPreset = nil
             performHotSwitch(to: targetPreset)
         } else if !desiredEnabled && isApplied {
             exit()
-        } else if !desiredEnabled && !portableActive && DisplayManager.pendingReady() {
+        } else if !desiredEnabled && !effectivePortableActive && DisplayManager.pendingReady() {
             restorePendingDisplays()
         } else if !desiredEnabled, var guardState = postRestoreGuard {
             let mismatched = DisplayManager.mismatchedRecords(in: guardState.records)

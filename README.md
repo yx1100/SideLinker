@@ -6,7 +6,7 @@ A native Liquid Glass menu bar utility built for **macOS 27** and Apple silicon 
 
 | Scenario | Condition | Behavior |
 |---|---|---|
-| Portable Wired Sidecar | No physical display is attached | Automatically connects your iPad over USB after login as the sole display (defaults to **Wired Only** so wireless P2P stays free for iPhone wireless Continuity Camera mic) |
+| Portable Wired Sidecar | No physical display is attached | Enables IOKit USB iPad monitoring only when headless (zero USB monitoring when physical displays are connected), connects within ~1s on new iPad plug-in, and adapts the placeholder virtual display to the connected iPad's exact resolution (defaults to **Wired Only** to preserve iPhone wireless Continuity Camera mic) |
 | Desk Sidecar | Physical displays are attached | Stays out of the way; connect or disconnect nearby iPads anytime from menu or settings |
 | Virtual Single Screen | Remote desktop from Mac / iPad / iPhone | Disables all physical displays and creates a virtual screen matching the controller device (supports HiDPI / 1x and 60/120Hz with hot-switching); restores original layout & positions on turn-off or 10s after CrossDesk disconnects |
 

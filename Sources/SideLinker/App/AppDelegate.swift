@@ -106,6 +106,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         )
 
+        remoteController.isSidecarConnecting = { [weak self] in
+            self?.portableController.isConnecting ?? false
+        }
+        remoteController.isPortableActive = { [weak self] in
+            self?.portableController.isPortableActive ?? false
+        }
+
         menuBarController = MenuBarController(
             snapshotProvider: { [weak self] in
                 guard let self else {
@@ -143,6 +150,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             },
             onOpenSettings: { [weak self] in
                 self?.showSettings()
+            },
+            onWillOpenMenu: { [weak self] in
+                self?.portableController.refreshSnapshotsOnly()
             },
             isSettingsWindowKey: { [weak self] in
                 self?.settingsWindow?.isKeyWindow == true || self?.tourWindow?.isKeyWindow == true

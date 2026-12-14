@@ -142,15 +142,7 @@ enum SidecarService {
 
         while case let service = IOIteratorNext(iterator), service != 0 {
             defer { IOObjectRelease(service) }
-            let vendor = (IORegistryEntryCreateCFProperty(service, "idVendor" as CFString, kCFAllocatorDefault, 0)?
-                .takeRetainedValue() as? NSNumber)?.intValue
-            guard vendor == 0x05ac else { continue }
-            let product = (IORegistryEntryCreateCFProperty(service, "USB Product Name" as CFString, kCFAllocatorDefault, 0)?
-                .takeRetainedValue() as? String)
-                ?? (IORegistryEntryCreateCFProperty(service, "kUSBProductString" as CFString, kCFAllocatorDefault, 0)?
-                    .takeRetainedValue() as? String)
-                ?? ""
-            if product.localizedCaseInsensitiveContains("iPad") {
+            if USBiPadMonitor.readAppleiPadProductName(from: service) != nil {
                 return true
             }
         }

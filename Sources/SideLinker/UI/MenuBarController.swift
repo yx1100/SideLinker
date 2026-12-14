@@ -22,6 +22,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private let onToggleSidecar: (String) -> Void
     private let onToggleRemote: () -> Void
     private let onOpenSettings: () -> Void
+    private let onWillOpenMenu: () -> Void
     private let isSettingsWindowKey: () -> Bool
 
     private var previousApp: NSRunningApplication?
@@ -31,12 +32,14 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         onToggleSidecar: @escaping (String) -> Void,
         onToggleRemote: @escaping () -> Void,
         onOpenSettings: @escaping () -> Void,
+        onWillOpenMenu: @escaping () -> Void,
         isSettingsWindowKey: @escaping () -> Bool
     ) {
         self.snapshotProvider = snapshotProvider
         self.onToggleSidecar = onToggleSidecar
         self.onToggleRemote = onToggleRemote
         self.onOpenSettings = onOpenSettings
+        self.onWillOpenMenu = onWillOpenMenu
         self.isSettingsWindowKey = isSettingsWindowKey
         super.init()
 
@@ -171,6 +174,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     }
 
     func menuWillOpen(_ menu: NSMenu) {
+        onWillOpenMenu()
         let front = NSWorkspace.shared.frontmostApplication
         previousApp = front == .current ? nil : front
         NSApp.activate()
