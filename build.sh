@@ -24,7 +24,7 @@ fi
 
 if [[ "${1:-}" == install ]]; then
   # 单屏显示开启时物理显示器是关着的，重装会让旧进程退出并恢复它们，正在远程的画面会被打断
-  if defaults read com.yx1100.sidelinker savedLayout >/dev/null 2>&1; then
+  if defaults read com.yx1100.sidelinker savedLayoutV3 >/dev/null 2>&1 || defaults read com.yx1100.sidelinker savedLayout >/dev/null 2>&1; then
     echo "单屏显示正在使用中，请先关闭后再安装" >&2
     exit 1
   fi

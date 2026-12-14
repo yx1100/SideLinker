@@ -1,13 +1,14 @@
 import Foundation
 import Darwin
 
-enum RemoteSessionEvent: Equatable {
+enum RemoteSessionEvent: Equatable, Sendable {
     case connected
     case disconnected
 }
 
-/// 远程软件只负责报告会话事件，虚拟单屏的状态与显示配置仍由 AppDelegate 统一控制
+/// 远程软件只负责报告会话事件，虚拟单屏的状态与显示配置仍由虚拟单屏控制器统一控制
 protocol RemoteSessionWatcher: AnyObject {
+    var providerName: String { get }
     var onEvent: ((RemoteSessionEvent) -> Void)? { get set }
     func start()
 }
@@ -98,11 +99,12 @@ struct RemoteRestoreSchedule {
     }
 }
 
-/// 从文件末尾开始监听，避免启动时重放历史断连；文件轮换后从新文件开头继续
+/// 从文件末尾开始监听 CrossDesk 日志，避免启动时重放历史断连；文件轮换后从新文件开头继续
 final class CrossDeskLogWatcher: RemoteSessionWatcher {
     static let defaultLogURL = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Logs/CrossDesk/crossdesk.log")
 
+    let providerName = "CrossDesk"
     var onEvent: ((RemoteSessionEvent) -> Void)?
 
     private let logURL: URL

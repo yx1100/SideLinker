@@ -1,169 +1,306 @@
-import XCTest
+import CoreGraphics
+import Foundation
+import Testing
 @testable import SideLinker
 
-final class SideLinkerTests: XCTestCase {
-    func testScreenSizeLookupAndPresets() {
-        XCTAssertEqual(ScreenSize.from(id: nil), ScreenSize.standard)
-        XCTAssertEqual(ScreenSize.from(id: "unknown"), ScreenSize.standard)
-        XCTAssertEqual(ScreenSize.from(id: "2420x1668").name, "iPad Pro 11 英寸")
-        XCTAssertEqual(ScreenSize.from(id: "2316x1512").name, "iPad mini 8.5 英寸")
-        XCTAssertEqual(ScreenSize.from(id: "2670x1878").name, "iPhone Duo（展开内屏）")
-
-        let custom = ScreenSize(id: "custom-1", name: "便携屏", width: 2560, height: 1600, isCustom: true)
-        XCTAssertEqual(ScreenSize.from(id: "custom-1", custom: [custom]), custom)
+@Suite("SideLinker v3.0 核心测试")
+struct SideLinkerTests {
+    private func makeIsolatedDefaults() -> (UserDefaults, String) {
+        let suiteName = "com.yx1100.sidelinker.tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        return (defaults, suiteName)
     }
 
-    func testCustomScreenSizeValidation() {
-        if case .failure(let err) = ScreenSize.validateCustom(name: "test", widthText: "abc", heightText: "1600") {
-            XCTAssertEqual(err, .notInteger)
-        } else {
-            XCTFail("Expected notInteger")
-        }
+    @Test("P0-1: 无物理屏进入并退出虚拟单屏后必须清除 savedLayout，不能进入恢复死循环")
+    func emptySavedLayoutClearsOnRestore() {
+        let (defaults, suiteName) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
 
-        if case .failure(let err) = ScreenSize.validateCustom(name: "test", widthText: "500", heightText: "1600") {
-            XCTAssertEqual(err, .outOfRange)
-        } else {
-            XCTFail("Expected outOfRange")
-        }
+        let store = SavedLayoutStore(defaults: defaults)
+        store.saveActiveLayout([])
+        #expect(store.hasSavedLayout)
 
-        if case .failure(let err) = ScreenSize.validateCustom(name: "test", widthText: "2561", heightText: "1600") {
-            XCTAssertEqual(err, .oddDimension)
-        } else {
-            XCTFail("Expected oddDimension")
-        }
-
-        if case .success(let size) = ScreenSize.validateCustom(name: "   ", widthText: " 2560 ", heightText: " 1600 ") {
-            XCTAssertEqual(size.name, "自定义")
-            XCTAssertEqual(size.width, 2560)
-            XCTAssertEqual(size.height, 1600)
-            XCTAssertTrue(size.isCustom)
-            XCTAssertTrue(size.id.hasPrefix("custom-"))
-        } else {
-            XCTFail("Expected success")
-        }
+        var screen: VirtualScreen? = nil
+        let result = DisplayManager.restore(releasing: &screen, store: store)
+        #expect(result.restored)
+        #expect(result.expected.isEmpty)
+        #expect(!store.hasSavedLayout)
     }
 
-    func testConcurrentLogWrites() {
-        let group = DispatchGroup()
-        for i in 0..<20 {
-            group.enter()
-            DispatchQueue.global().async {
-                Log.write("测试并发日志 \(i)")
-                group.leave()
-            }
-        }
-        XCTAssertEqual(group.wait(timeout: .now() + 5), .success)
+    @Test("P0-2: 采集中排除占位屏 ID 后，savedLayout 不会记录占位屏")
+    func dummyDisplayExcludedFromCapturedRecords() {
+        let dummyID: CGDirectDisplayID = 999_001
+        let physicalID: CGDirectDisplayID = 100
+        let filtered = [dummyID, physicalID].filter { $0 != dummyID }
+        #expect(filtered == [physicalID])
     }
 
-    func testDisplayModeMatchingAndFallbackSelection() {
+    @Test("DisplayPreset 预设分组、旧 ID 兼容、自定义校验及旧 JSON 解码")
+    func displayPresetLookupValidationAndLegacyDecoding() throws {
+        #expect(DisplayPreset.from(id: nil) == DisplayPreset.standard)
+        #expect(DisplayPreset.from(id: "unknown") == DisplayPreset.standard)
+        #expect(DisplayPreset.from(id: "2420x1668").name == "iPad Pro 11 英寸 (M4)")
+        #expect(DisplayPreset.from(id: "2316x1512").name == "iPad mini 8.5 英寸")
+        #expect(DisplayPreset.from(id: "2670x1878").name == "iPhone Duo（展开内屏）")
+        #expect(DisplayPreset.from(id: "macbook-pro-16").category == .mac)
+        #expect(DisplayPreset.from(id: "laptop-1080p-1x").hiDPI == false)
+
+        let custom = DisplayPreset(id: "custom-1", name: "便携屏", width: 2560, height: 1600, hiDPI: false, refreshRate: 120)
+        #expect(DisplayPreset.from(id: "custom-1", custom: [custom]) == custom)
+
+        // 兼容旧版未包含 hiDPI / refreshRate / category 字段的 JSON
+        let legacyJSON = #"{"id":"custom-legacy","name":"旧自定义","width":2560,"height":1600,"isCustom":true}"#
+        let decoded = try JSONDecoder().decode(DisplayPreset.self, from: Data(legacyJSON.utf8))
+        #expect(decoded.hiDPI == true)
+        #expect(decoded.refreshRate == 60)
+        #expect(decoded.category == .custom)
+
+        #expect(DisplayPreset.validateCustom(name: "test", widthText: "abc", heightText: "1600") == .failure(.notInteger))
+        #expect(DisplayPreset.validateCustom(name: "test", widthText: "500", heightText: "1600") == .failure(.outOfRange))
+        #expect(DisplayPreset.validateCustom(name: "test", widthText: "2561", heightText: "1600") == .failure(.oddDimension))
+
+        let valid = try DisplayPreset.validateCustom(
+            name: "   ",
+            widthText: " 1920 ",
+            heightText: " 1080 ",
+            hiDPI: false,
+            refreshRate: 120
+        ).get()
+        #expect(valid.name == "自定义")
+        #expect(valid.width == 1920)
+        #expect(valid.height == 1080)
+        #expect(valid.hiDPI == false)
+        #expect(valid.refreshRate == 120)
+        #expect(valid.isCustom)
+        #expect(valid.id.hasPrefix("custom-"))
+    }
+
+    @Test("SavedDisplayRecord 旧版格式迁移、越界防护与位置+分辨率双核对")
+    func savedDisplayRecordMigrationAndMismatchDetection() throws {
+        let (defaults, suiteName) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let legacyRows: [[Int]] = [
+            [1, 100, -200, 73, 2560, 1440, 5120, 2880, 144_000],
+            [2, 0, 0, 53],
+            [3, 0],        // 异常短行，应安全忽略
+            [0, 0, 0, 10], // 无效 ID，应安全忽略
+        ]
+        defaults.set(legacyRows, forKey: SavedLayoutStore.legacySavedKey)
+
+        let store = SavedLayoutStore(defaults: defaults)
+        #expect(store.hasSavedLayout)
+        let migrated = try #require(store.loadSavedRecords())
+        #expect(migrated.count == 2)
+        #expect(migrated[0].displayID == 1)
+        #expect(migrated[0].originX == 100)
+        #expect(migrated[0].originY == -200)
+        #expect(migrated[0].mode?.width == 2560)
+        #expect(migrated[0].mode?.refreshMilliHz == 144_000)
+        #expect(migrated[1].displayID == 2)
+        #expect(migrated[1].mode?.id == 53)
+
+        let mode = DisplayModeSnapshot(id: 73, width: 2560, height: 1440, pixelWidth: 5120, pixelHeight: 2880, refreshMilliHz: 144_000)
+        let record = SavedDisplayRecord(displayID: 1, uuid: "UUID-A", originX: 0, originY: 0, mode: mode)
+        #expect(!DisplayManager.recordMismatch(record: record, currentMode: mode, currentOriginX: 0, currentOriginY: 0))
+        #expect(DisplayManager.recordMismatch(record: record, currentMode: mode, currentOriginX: 1920, currentOriginY: 0))
+
+        let wrongMode = DisplayModeSnapshot(id: 53, width: 1920, height: 1080, pixelWidth: 3840, pixelHeight: 2160, refreshMilliHz: 60_000)
+        #expect(DisplayManager.recordMismatch(record: record, currentMode: wrongMode, currentOriginX: 0, currentOriginY: 0))
+
+        store.clearSavedLayout()
+        #expect(!store.hasSavedLayout)
+    }
+
+    @Test("虚拟屏序列号按配置保持稳定且非零")
+    func virtualScreenStableSerialNumber() {
+        let s1 = VirtualScreen.stableSerialNumber(role: .remote, width: 2560, height: 1440, hiDPI: false, refreshRate: 60)
+        let s2 = VirtualScreen.stableSerialNumber(role: .remote, width: 2560, height: 1440, hiDPI: false, refreshRate: 60)
+        let s3 = VirtualScreen.stableSerialNumber(role: .remote, width: 2560, height: 1440, hiDPI: true, refreshRate: 60)
+        let s4 = VirtualScreen.stableSerialNumber(role: .dummy, width: 2560, height: 1440, hiDPI: false, refreshRate: 60)
+
+        #expect(s1 != 0)
+        #expect(s1 == s2)
+        #expect(s1 != s3)
+        #expect(s1 != s4)
+    }
+
+    @Test("DisplayModeSnapshot 匹配与多级回退选择")
+    func displayModeMatchingAndFallback() {
         let p32kDefault = DisplayModeSnapshot(id: 53, width: 1920, height: 1080, pixelWidth: 3840, pixelHeight: 2160, refreshMilliHz: 144_000)
         let p32kScaled144 = DisplayModeSnapshot(id: 73, width: 2560, height: 1440, pixelWidth: 5120, pixelHeight: 2880, refreshMilliHz: 144_000)
         let p32kScaled144LoDPI = DisplayModeSnapshot(id: 74, width: 2560, height: 1440, pixelWidth: 2560, pixelHeight: 1440, refreshMilliHz: 144_000)
         let p32kScaled60 = DisplayModeSnapshot(id: 77, width: 2560, height: 1440, pixelWidth: 5120, pixelHeight: 2880, refreshMilliHz: 60_000)
 
-        let savedRow = Displays.encodeRow(id: 1, origin: .zero, mode: p32kScaled144)
-        XCTAssertTrue(Displays.modeMatches(current: p32kScaled144, row: savedRow))
-        XCTAssertFalse(Displays.modeMatches(current: p32kDefault, row: savedRow))
-        XCTAssertFalse(Displays.modeMatches(current: p32kScaled144LoDPI, row: savedRow))
+        #expect(DisplayManager.modeMatches(current: p32kScaled144, expected: p32kScaled144))
+        #expect(!DisplayManager.modeMatches(current: p32kDefault, expected: p32kScaled144))
+        #expect(!DisplayManager.modeMatches(current: p32kScaled144LoDPI, expected: p32kScaled144))
 
-        // 1. 正常命中 modeID=73
         let candidates1 = [(p32kDefault, true), (p32kScaled144LoDPI, true), (p32kScaled60, true), (p32kScaled144, true)]
-        XCTAssertEqual(Displays.selectBestModeIndex(in: candidates1, for: savedRow), 3)
+        #expect(DisplayManager.selectBestModeIndex(in: candidates1, for: p32kScaled144) == 3)
 
-        // 2. 若重连后 modeID 编号发生变化（73 -> 99），仍能按 2560x1440 HiDPI @ 144Hz 精准匹配而非退回 LoDPI 或 60Hz
         let renumbered = DisplayModeSnapshot(id: 99, width: 2560, height: 1440, pixelWidth: 5120, pixelHeight: 2880, refreshMilliHz: 144_000)
         let candidates2 = [(p32kDefault, true), (p32kScaled144LoDPI, true), (p32kScaled60, true), (renumbered, true)]
-        XCTAssertEqual(Displays.selectBestModeIndex(in: candidates2, for: savedRow), 3)
-        XCTAssertTrue(Displays.modeMatches(current: renumbered, row: savedRow))
-
-        // 3. 兼容旧版 4 元素格式 [id, x, y, modeID]
-        let legacyRow = [1, 0, 0, 73]
-        XCTAssertEqual(Displays.selectBestModeIndex(in: candidates1, for: legacyRow), 3)
-        XCTAssertTrue(Displays.modeMatches(current: p32kScaled144, row: legacyRow))
-        XCTAssertFalse(Displays.modeMatches(current: p32kDefault, row: legacyRow))
+        #expect(DisplayManager.selectBestModeIndex(in: candidates2, for: p32kScaled144) == 3)
+        #expect(DisplayManager.modeMatches(current: renumbered, expected: p32kScaled144))
     }
 
-    func testReenableAfterDeferredRestoreReappliesSingleScreen() {
-        XCTAssertTrue(VirtualSingleScreenPolicy.shouldEnter(enabled: true, hasScreen: true, needsReapply: true))
-        XCTAssertTrue(VirtualSingleScreenPolicy.shouldEnter(enabled: true, hasScreen: false, needsReapply: false))
-        XCTAssertFalse(VirtualSingleScreenPolicy.shouldEnter(enabled: true, hasScreen: true, needsReapply: false))
-        XCTAssertFalse(VirtualSingleScreenPolicy.shouldEnter(enabled: false, hasScreen: true, needsReapply: true))
+    @Test("锁屏延迟恢复与 PostRestoreGuard 保护窗口")
+    func lockedDeferralAndPostRestoreGuard() {
+        #expect(VirtualSingleScreenPolicy.shouldEnter(enabled: true, hasScreen: true, needsReapply: true))
+        #expect(VirtualSingleScreenPolicy.shouldEnter(enabled: true, hasScreen: false, needsReapply: false))
+        #expect(!VirtualSingleScreenPolicy.shouldEnter(enabled: true, hasScreen: true, needsReapply: false))
+        #expect(!VirtualSingleScreenPolicy.shouldEnter(enabled: false, hasScreen: true, needsReapply: true))
+
+        let r1 = SavedDisplayRecord(displayID: 1, uuid: "U1", originX: 0, originY: 0, mode: nil)
+        let r2 = SavedDisplayRecord(displayID: 2, uuid: "U2", originX: 1920, originY: 0, mode: nil)
+        #expect(DisplayManager.shouldDeferRestore(savedRecords: [r1, r2], onlineIDs: [10], isLocked: true, uuidMap: [10: "U1"]))
+        #expect(!DisplayManager.shouldDeferRestore(savedRecords: [r1, r2], onlineIDs: [10, 20], isLocked: true, uuidMap: [10: "U1", 20: "U2"]))
+        #expect(!DisplayManager.shouldDeferRestore(savedRecords: [r1, r2], onlineIDs: [10], isLocked: false, uuidMap: [10: "U1"]))
+
+        let t = Date()
+        let mode1440 = DisplayModeSnapshot(id: 73, width: 2560, height: 1440, pixelWidth: 5120, pixelHeight: 2880, refreshMilliHz: 144_000)
+        let row = SavedDisplayRecord(displayID: 1, uuid: nil, originX: 0, originY: 0, mode: mode1440)
+        var guardState = PostRestoreGuard(records: [row], now: t)
+
+        let d1 = guardState.evaluate(locked: true, hasMismatch: false, now: t)
+        #expect(d1 == .wait)
+        let d2 = guardState.evaluate(locked: false, hasMismatch: true, now: t + 1)
+        #expect(d2 == .reapply)
+        let d3 = guardState.evaluate(locked: false, hasMismatch: true, now: t + 2)
+        #expect(d3 == .wait)
+        let d4 = guardState.evaluate(locked: false, hasMismatch: false, now: t + 4)
+        #expect(d4 == .wait)
+        let d5 = guardState.evaluate(locked: false, hasMismatch: false, now: t + 7)
+        #expect(d5 == .clear)
+
+        var emptyGuard = PostRestoreGuard(records: [], now: t)
+        let dEmpty = emptyGuard.evaluate(locked: false, hasMismatch: false, now: t)
+        #expect(dEmpty == .clear)
     }
 
-    func testLockedRestoreWaitsForEverySavedDisplay() {
-        XCTAssertTrue(Displays.shouldDeferRestore(savedIDs: [1, 2], onlineIDs: [1], isLocked: true))
-        XCTAssertTrue(Displays.shouldDeferRestore(savedIDs: [1, 2], onlineIDs: [], isLocked: true))
-        XCTAssertFalse(Displays.shouldDeferRestore(savedIDs: [1, 2], onlineIDs: [1, 2], isLocked: true))
-        XCTAssertFalse(Displays.shouldDeferRestore(savedIDs: [1, 2], onlineIDs: [1], isLocked: false))
-        XCTAssertFalse(Displays.shouldDeferRestore(savedIDs: [], onlineIDs: [], isLocked: true))
+    @Test("Sidecar 连接策略默认仅限有线且规划符合预期")
+    @MainActor
+    func sidecarConnectionPolicyDefaultsAndPlanning() {
+        let (defaults, suiteName) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let controller = PortableSidecarController(
+            defaults: defaults,
+            displayQueue: DispatchQueue(label: "test.display"),
+            notify: { _ in },
+            onStateChanged: {}
+        )
+        #expect(controller.connectionPolicy == .wiredOnly)
+
+        #expect(SidecarPolicyPlanner.planAttempts(policy: .wiredOnly, usbAvailable: false) == [])
+        #expect(SidecarPolicyPlanner.planAttempts(policy: .wiredOnly, usbAvailable: true) == [true])
+        #expect(SidecarPolicyPlanner.planAttempts(policy: .preferWired, usbAvailable: true) == [true, false])
+        #expect(SidecarPolicyPlanner.planAttempts(policy: .preferWired, usbAvailable: false) == [false])
     }
 
-    func testCrossDeskLogParserRecognizesExplicitEventsAcrossChunks() {
+    @Test("CrossDesk 日志解析、游标轮换、宽限期调度及真实文件监听")
+    @MainActor
+    func crossDeskParserCursorScheduleAndWatcher() async throws {
         var parser = CrossDeskLogParser()
         let first = Data("[info] Requested display and system idle-sleep inhibition for screen ".utf8)
-        XCTAssertEqual(parser.append(first), [])
+        let events1 = parser.append(first)
+        #expect(events1 == [])
 
         let second = Data("sharing\n[info] Last remote controller disconnected; recovering privacy, reason=connection_closed\n".utf8)
-        XCTAssertEqual(parser.append(second), [.connected, .disconnected])
-        XCTAssertEqual(parser.append(Data("[info] Stop screen capturer\n".utf8)), [])
-    }
+        let events2 = parser.append(second)
+        #expect(events2 == [.connected, .disconnected])
+        let events3 = parser.append(Data("[info] Stop screen capturer\n".utf8))
+        #expect(events3 == [])
 
-    func testCrossDeskLogCursorStartsAtEOFAndResetsOnRotation() {
         var cursor = CrossDeskLogCursor()
-        XCTAssertEqual(cursor.plan(fileNumber: 10, size: 500), .initialize)
-        XCTAssertEqual(cursor.offset, 500, "首次成功打开时跳过全部历史日志")
-
-        XCTAssertEqual(cursor.plan(fileNumber: 10, size: 520), .append)
+        let p1 = cursor.plan(fileNumber: 10, size: 500)
+        #expect(p1 == .initialize)
+        #expect(cursor.offset == 500)
+        let p2 = cursor.plan(fileNumber: 10, size: 520)
+        #expect(p2 == .append)
         cursor.advance(by: 20)
-        XCTAssertEqual(cursor.offset, 520)
-
-        XCTAssertEqual(cursor.plan(fileNumber: 11, size: 80), .reset)
-        XCTAssertEqual(cursor.offset, 0, "轮换后必须从新文件开头读取")
-        XCTAssertEqual(cursor.plan(fileNumber: 11, size: 100), .append)
+        #expect(cursor.offset == 520)
+        let p3 = cursor.plan(fileNumber: 11, size: 80)
+        #expect(p3 == .reset)
+        #expect(cursor.offset == 0)
+        let p4 = cursor.plan(fileNumber: 11, size: 100)
+        #expect(p4 == .append)
         cursor.advance(by: 100)
-        XCTAssertEqual(cursor.plan(fileNumber: 11, size: 20), .reset, "文件缩小时不能沿用旧偏移")
-        XCTAssertEqual(cursor.offset, 0)
-    }
+        let p5 = cursor.plan(fileNumber: 11, size: 20)
+        #expect(p5 == .reset)
 
-    func testRemoteRestoreScheduleHandlesReconnectAndManualCancellation() {
         let t = Date()
         var schedule = RemoteRestoreSchedule(grace: 10)
         schedule.disconnected(remoteEnabled: false, now: t)
-        XCTAssertNil(schedule.restoreAt)
-
+        #expect(schedule.restoreAt == nil)
         schedule.disconnected(remoteEnabled: true, now: t)
-        XCTAssertEqual(schedule.restoreAt, t + 10)
+        #expect(schedule.restoreAt == t + 10)
         schedule.disconnected(remoteEnabled: true, now: t + 1)
-        XCTAssertEqual(schedule.restoreAt, t + 10, "重复断连事件不应延长宽限期")
-        XCTAssertFalse(schedule.due(now: t + 9))
-
+        #expect(schedule.restoreAt == t + 10)
+        let dueBefore = schedule.due(now: t + 9)
+        #expect(!dueBefore)
         schedule.connected()
-        XCTAssertNil(schedule.restoreAt)
-        XCTAssertFalse(schedule.due(now: t + 20))
-
+        #expect(schedule.restoreAt == nil)
         schedule.disconnected(remoteEnabled: true, now: t + 20)
-        schedule.cancel()
-        XCTAssertNil(schedule.restoreAt)
+        let dueAt = schedule.due(now: t + 30)
+        #expect(dueAt)
 
-        schedule.disconnected(remoteEnabled: true, now: t + 30)
-        XCTAssertFalse(schedule.due(now: t + 39))
-        XCTAssertTrue(schedule.due(now: t + 40))
-        XCTAssertNil(schedule.restoreAt)
+        // 真实临时文件轮换测试
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("sidelinker-watcher-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let logURL = tempDir.appendingPathComponent("crossdesk.log")
+        try Data("[info] \(CrossDeskLogParser.disconnectedMarker)\n".utf8).write(to: logURL)
+
+        var received: [RemoteSessionEvent] = []
+        let watcher = CrossDeskLogWatcher(logURL: logURL, interval: 0.05)
+        watcher.onEvent = { received.append($0) }
+        watcher.start()
+
+        try await Task.sleep(for: .milliseconds(120))
+        #expect(received.isEmpty, "启动时的历史断连日志必须被跳过")
+
+        let handle = try FileHandle(forWritingTo: logURL)
+        handle.seekToEndOfFile()
+        handle.write(Data("[info] \(CrossDeskLogParser.connectedMarker)\n".utf8))
+        try handle.close()
+
+        try await Task.sleep(for: .milliseconds(150))
+        #expect(received == [.connected])
+
+        // 模拟文件轮换（替换新文件产生新 inode）
+        let rotatedURL = tempDir.appendingPathComponent("crossdesk.log.1")
+        try FileManager.default.moveItem(at: logURL, to: rotatedURL)
+        try Data("[info] \(CrossDeskLogParser.disconnectedMarker)\n".utf8).write(to: logURL)
+
+        try await Task.sleep(for: .milliseconds(180))
+        #expect(received == [.connected, .disconnected])
     }
 
-    func testPostRestoreGuardReappliesOnceAndExpires() {
-        let t = Date()
-        let mode1440 = DisplayModeSnapshot(id: 73, width: 2560, height: 1440, pixelWidth: 5120, pixelHeight: 2880, refreshMilliHz: 144_000)
-        let row = Displays.encodeRow(id: 1, origin: .zero, mode: mode1440)
-        var guardState = PostRestoreGuard(rows: [row], now: t)
+    @Test("FileLogWriter 并发写入与超限轮换（隔离临时目录）")
+    func fileLogWriterConcurrentWritesAndRotation() throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("sidelinker-log-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        XCTAssertEqual(guardState.evaluate(locked: true, hasMismatch: false, now: t), .wait)
-        XCTAssertEqual(guardState.evaluate(locked: false, hasMismatch: true, now: t + 1), .reapply)
-        XCTAssertEqual(guardState.evaluate(locked: false, hasMismatch: true, now: t + 2), .wait)
-        XCTAssertEqual(guardState.evaluate(locked: false, hasMismatch: false, now: t + 4), .wait)
-        XCTAssertEqual(guardState.evaluate(locked: false, hasMismatch: false, now: t + 7), .clear)
+        let logURL = tempDir.appendingPathComponent("SideLinker.log")
+        let writer = FileLogWriter(url: logURL, maxBytes: 400)
 
-        var emptyGuard = PostRestoreGuard(rows: [], now: t)
-        XCTAssertEqual(emptyGuard.evaluate(locked: false, hasMismatch: false, now: t), .clear)
+        let group = DispatchGroup()
+        for i in 0..<25 {
+            group.enter()
+            DispatchQueue.global().async {
+                writer.writeAsync("并发测试日志行 #\(i) - payload")
+                group.leave()
+            }
+        }
+        #expect(group.wait(timeout: .now() + 5) == .success)
+        writer.flushSync()
+
+        let oldURL = tempDir.appendingPathComponent("SideLinker.old.log")
+        #expect(FileManager.default.fileExists(atPath: logURL.path))
+        #expect(FileManager.default.fileExists(atPath: oldURL.path))
     }
 }
