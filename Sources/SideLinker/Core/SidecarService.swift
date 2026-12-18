@@ -1,3 +1,4 @@
+import CGPrivate
 import Darwin
 import Foundation
 import IOKit
@@ -117,7 +118,7 @@ enum SidecarService {
         let allDevices = devices()
         let connectedIDs = Set(connected().map { identifier($0) })
         let attachedNames = USBiPadMonitor.attachediPadNames()
-        let anriActive = isInterfaceActive("anri0")
+        let anriActive = hasActiveInterface(withPrefix: "anri")
         let globalUSB = anriActive || !attachedNames.isEmpty
         let activeTransport = connectedIDs.isEmpty ? .unknown : detectActiveTransport()
 
@@ -147,32 +148,62 @@ enum SidecarService {
 
     /// 检查是否有 Apple iPad 通过 USB 数据总线或 USB 伴生网卡接入
     static func isUSBiPadAttached() -> Bool {
-        isInterfaceActive("anri0") || !USBiPadMonitor.attachediPadNames().isEmpty
+        hasActiveInterface(withPrefix: "anri") || !USBiPadMonitor.attachediPadNames().isEmpty
     }
 
-    /// 识别当前随航实际使用的传输通道：anri0 活跃优先判定为有线，否则若 llw0 活跃判定为无线
+    /// 识别当前随航实际使用的传输通道：anri*/anpi* 活跃优先判定为有线，否则若 llw0 活跃判定为无线
     static func detectActiveTransport() -> SidecarTransport {
-        if isInterfaceActive("anri0") { return .wired }
+        if hasActiveWiredInterface() { return .wired }
         if isInterfaceActive("llw0") { return .wireless }
         return .unknown
     }
 
-    private static func isInterfaceActive(_ name: String) -> Bool {
+    static func evaluateInterfaceActive(mediaResult: Int32, flags: Int32) -> Bool {
+        if mediaResult >= 0 { return mediaResult == 1 }
+        return (flags & IFF_UP) != 0 && (flags & IFF_RUNNING) != 0
+    }
+
+    static func isInterfaceActive(_ name: String) -> Bool {
+        let media = name.withCString { SLInterfaceMediaActive($0) }
+        if media >= 0 { return media == 1 }
+
         var addrs: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&addrs) == 0, let first = addrs else { return false }
         defer { freeifaddrs(first) }
         var cursor: UnsafeMutablePointer<ifaddrs>? = first
         while let current = cursor {
             let ifa = current.pointee
-            if let cname = ifa.ifa_name, String(cString: cname) == name {
-                let flags = Int32(ifa.ifa_flags)
-                if (flags & IFF_UP) != 0 && (flags & IFF_RUNNING) != 0 {
+            if let cname = ifa.ifa_name, String(cString: cname) == name,
+               evaluateInterfaceActive(mediaResult: -1, flags: Int32(ifa.ifa_flags)) {
+                return true
+            }
+            cursor = ifa.ifa_next
+        }
+        return false
+    }
+
+    static func hasActiveInterface(withPrefix prefix: String) -> Bool {
+        var addrs: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&addrs) == 0, let first = addrs else { return false }
+        defer { freeifaddrs(first) }
+
+        var seen: Set<String> = []
+        var cursor: UnsafeMutablePointer<ifaddrs>? = first
+        while let current = cursor {
+            let ifa = current.pointee
+            if let cname = ifa.ifa_name {
+                let name = String(cString: cname)
+                if name.hasPrefix(prefix), seen.insert(name).inserted, isInterfaceActive(name) {
                     return true
                 }
             }
             cursor = ifa.ifa_next
         }
         return false
+    }
+
+    static func hasActiveWiredInterface() -> Bool {
+        hasActiveInterface(withPrefix: "anri") || hasActiveInterface(withPrefix: "anpi")
     }
 
     /// 按连接策略与设备顺序尝试建立随航连接
@@ -250,7 +281,7 @@ enum SidecarService {
 
         if group.wait(timeout: .now() + timeout) == .success {
             if let errorDesc { Log.write("随航连接返回错误（\(wired ? "有线" : "无线")）：\(errorDesc)") }
-            let actualTransport: SidecarTransport = succeeded ? (wired ? (isInterfaceActive("anri0") ? .wired : detectActiveTransport()) : detectActiveTransport()) : .unknown
+            let actualTransport: SidecarTransport = succeeded ? (wired ? (hasActiveWiredInterface() ? .wired : detectActiveTransport()) : detectActiveTransport()) : .unknown
             return SidecarActionResult(ok: succeeded, transport: actualTransport, errorDescription: errorDesc)
         }
 
