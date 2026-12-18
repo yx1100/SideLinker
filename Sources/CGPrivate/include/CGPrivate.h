@@ -33,4 +33,7 @@ NS_ASSUME_NONNULL_BEGIN
 // 在显示配置事务里关闭/打开一块显示器，效果等同拔掉/插回
 extern CGError CGSConfigureDisplayEnabled(CGDisplayConfigRef config, CGDirectDisplayID display, bool enabled);
 
+// 查询网络接口真实链路状态（SIOCGIFMEDIA / IFM_ACTIVE）：1=活跃，0=未活跃，-1=接口不存在或不支持媒体状态查询
+int SLInterfaceMediaActive(const char *ifname);
+
 NS_ASSUME_NONNULL_END

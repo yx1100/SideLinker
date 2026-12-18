@@ -454,4 +454,24 @@ struct SideLinkerTests {
         let events = rustDeskParser.append(Data("[INFO] New peer connection from 10.0.0.2\n[INFO] close_session 123\n".utf8))
         #expect(events == [.connected, .disconnected])
     }
+
+    @Test("USB-C 反向角色 IOPort 检测与真实网卡媒体活跃状态判定")
+    func dualRolePortAndInterfaceMediaActive() {
+        #expect(USBiPadMonitor.parseVendorID(Data([0x05, 0xac])) == 0x05ac)
+        #expect(USBiPadMonitor.parseVendorID(NSNumber(value: 0x05ac)) == 0x05ac)
+        #expect(USBiPadMonitor.parseVendorID(Data([0x05])) == nil)
+        #expect(USBiPadMonitor.parseVendorID("05ac") == nil)
+
+        #expect(USBiPadMonitor.isAppleiPadPort(connectionActive: true, vendorID: 0x05ac, mfgString: "iPad"))
+        #expect(!USBiPadMonitor.isAppleiPadPort(connectionActive: false, vendorID: 0x05ac, mfgString: "iPad"))
+        #expect(!USBiPadMonitor.isAppleiPadPort(connectionActive: true, vendorID: 0x05ac, mfgString: "iPhone"))
+        #expect(!USBiPadMonitor.isAppleiPadPort(connectionActive: true, vendorID: 0x1a40, mfgString: "iPad"))
+        #expect(!USBiPadMonitor.isAppleiPadPort(connectionActive: true, vendorID: 0x05ac, mfgString: nil))
+
+        let upRunningFlags = IFF_UP | IFF_RUNNING
+        #expect(!SidecarService.evaluateInterfaceActive(mediaResult: 0, flags: upRunningFlags))
+        #expect(SidecarService.evaluateInterfaceActive(mediaResult: 1, flags: 0))
+        #expect(SidecarService.evaluateInterfaceActive(mediaResult: -1, flags: upRunningFlags))
+        #expect(!SidecarService.evaluateInterfaceActive(mediaResult: -1, flags: IFF_UP))
+    }
 }
