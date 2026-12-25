@@ -47,6 +47,24 @@ struct SidecarDeviceSnapshot: Identifiable, Equatable, Sendable {
     let transport: SidecarTransport
 }
 
+enum SidecarUSBReadiness: Equatable, Sendable {
+    case none
+    case physicalOnly(names: [String])
+    case wiredLinkReady(names: [String])
+
+    var isAttached: Bool {
+        switch self {
+        case .none: false
+        case .physicalOnly, .wiredLinkReady: true
+        }
+    }
+
+    var isLinkReady: Bool {
+        if case .wiredLinkReady = self { return true }
+        return false
+    }
+}
+
 struct SidecarActionResult: Equatable, Sendable {
     let ok: Bool
     let transport: SidecarTransport
@@ -69,10 +87,13 @@ enum SidecarPolicyPlanner {
 enum SidecarService {
     typealias CompletionBlock = @convention(block) (NSError?) -> Void
 
+    private static let frameworkHandle: UnsafeMutableRawPointer? = dlopen(
+        "/System/Library/PrivateFrameworks/SidecarCore.framework/SidecarCore",
+        RTLD_LAZY
+    )
+
     private static let managerClass: NSObject.Type? = {
-        guard dlopen("/System/Library/PrivateFrameworks/SidecarCore.framework/SidecarCore", RTLD_LAZY) != nil else {
-            return nil
-        }
+        guard frameworkHandle != nil else { return nil }
         return NSClassFromString("SidecarDisplayManager") as? NSObject.Type
     }()
 
@@ -83,6 +104,24 @@ enum SidecarService {
         return cls.perform(sel)?.takeUnretainedValue() as? NSObject
     }()
 
+    static let devicesChangedNotificationName: Notification.Name = resolveNotificationName(
+        symbol: "SidecarDevicesChangedNotification",
+        fallback: "SidecarDevicesChangedNotification"
+    )
+
+    static let connectedDevicesChangedNotificationName: Notification.Name = resolveNotificationName(
+        symbol: "SidecarDisplayManagerConnectedDevicesChangedNotification",
+        fallback: "SidecarDisplayManagerConnectedDevicesChangedNotification"
+    )
+
+    private static func resolveNotificationName(symbol: String, fallback: String) -> Notification.Name {
+        if let handle = frameworkHandle, let ptr = dlsym(handle, symbol) {
+            let value = ptr.assumingMemoryBound(to: NSString.self).pointee as String
+            if !value.isEmpty { return Notification.Name(value) }
+        }
+        return Notification.Name(fallback)
+    }
+
     static var isSupported: Bool {
         guard let cls = managerClass else { return false }
         let sel = Selector(("isSupported"))
@@ -91,9 +130,41 @@ enum SidecarService {
         return fn(cls, sel).boolValue
     }
 
-    /// 可连接的设备，排除同样出现在列表里的 Vision Pro
-    static func devices() -> [NSObject] { list("devices").filter { !isRealityDevice($0) } }
+    /// 可连接的显示设备：排除 Vision Pro 并优先核对 offersAdditionalDisplay 能力标志
+    static func devices(forceRefresh: Bool = false) -> [NSObject] {
+        if forceRefresh {
+            triggerRelayDeviceFetch()
+        }
+        return list("devices").filter { isDisplayCapable($0) }
+    }
+
     static func connected() -> [NSObject] { list("connectedDevices") }
+
+    static func connectedDisplayIDs() -> Set<CGDirectDisplayID> {
+        var ids: Set<CGDirectDisplayID> = []
+        for device in connected() {
+            if let id = displayID(for: device) {
+                ids.insert(id)
+            }
+        }
+        return ids
+    }
+
+    static func displayID(for device: NSObject) -> CGDirectDisplayID? {
+        guard let manager else { return nil }
+        let configSel = Selector(("configForDevice:"))
+        guard manager.responds(to: configSel),
+              let config = manager.perform(configSel, with: device)?.takeUnretainedValue() as? NSObject else {
+            return nil
+        }
+        let sel = Selector(("displayID"))
+        guard config.responds(to: sel),
+              let number = config.perform(sel)?.takeUnretainedValue() as? NSNumber,
+              number.uint32Value != 0 else {
+            return nil
+        }
+        return CGDirectDisplayID(number.uint32Value)
+    }
 
     static func name(_ device: NSObject) -> String {
         let sel = Selector(("name"))
@@ -114,12 +185,16 @@ enum SidecarService {
     }
 
     /// 采集当前设备列表与通道快照（应在后台队列调用，避免主线程阻塞在 XPC）
-    static func deviceSnapshots() -> [SidecarDeviceSnapshot] {
-        let allDevices = devices()
+    static func deviceSnapshots(forceRefresh: Bool = false) -> [SidecarDeviceSnapshot] {
+        let allDevices = devices(forceRefresh: forceRefresh)
         let connectedIDs = Set(connected().map { identifier($0) })
-        let attachedNames = USBiPadMonitor.attachediPadNames()
-        let anriActive = hasActiveInterface(withPrefix: "anri")
-        let globalUSB = anriActive || !attachedNames.isEmpty
+        let readiness = usbReadiness()
+        let attachedNames: [String]
+        switch readiness {
+        case .none: attachedNames = []
+        case .physicalOnly(let names), .wiredLinkReady(let names): attachedNames = names
+        }
+        let globalUSB = readiness.isAttached
         let activeTransport = connectedIDs.isEmpty ? .unknown : detectActiveTransport()
 
         let perDeviceMatches: [Bool] = allDevices.map { device in
@@ -146,9 +221,31 @@ enum SidecarService {
         }
     }
 
+    static func classifyUSBReadiness(
+        attachedNames: [String],
+        anriActive: Bool,
+        anpiActive: Bool
+    ) -> SidecarUSBReadiness {
+        if anriActive || (anpiActive && !attachedNames.isEmpty) {
+            return .wiredLinkReady(names: attachedNames)
+        }
+        if !attachedNames.isEmpty {
+            return .physicalOnly(names: attachedNames)
+        }
+        return .none
+    }
+
+    static func usbReadiness() -> SidecarUSBReadiness {
+        classifyUSBReadiness(
+            attachedNames: USBiPadMonitor.attachediPadNames(),
+            anriActive: hasActiveInterface(withPrefix: "anri"),
+            anpiActive: hasActiveInterface(withPrefix: "anpi")
+        )
+    }
+
     /// 检查是否有 Apple iPad 通过 USB 数据总线或 USB 伴生网卡接入
     static func isUSBiPadAttached() -> Bool {
-        hasActiveInterface(withPrefix: "anri") || !USBiPadMonitor.attachediPadNames().isEmpty
+        usbReadiness().isAttached
     }
 
     /// 识别当前随航实际使用的传输通道：anri*/anpi* 活跃优先判定为有线，否则若 llw0 活跃判定为无线
@@ -241,7 +338,11 @@ enum SidecarService {
         var errorDesc: String?
         let completion: CompletionBlock = { error in
             if let error {
-                errorDesc = "\(error.domain)(\(error.code)): \(error.localizedDescription)"
+                errorDesc = friendlyErrorDescription(
+                    domain: error.domain,
+                    code: error.code,
+                    fallback: error.localizedDescription
+                )
             }
             succeeded = error == nil
             group.leave()
@@ -310,7 +411,11 @@ enum SidecarService {
         var errorDesc: String?
         let completion: CompletionBlock = { error in
             if let error {
-                errorDesc = "\(error.domain)(\(error.code)): \(error.localizedDescription)"
+                errorDesc = friendlyErrorDescription(
+                    domain: error.domain,
+                    code: error.code,
+                    fallback: error.localizedDescription
+                )
             }
             succeeded = error == nil
             group.leave()
@@ -345,6 +450,35 @@ enum SidecarService {
         let sel = Selector((selectorName))
         guard let manager, manager.responds(to: sel) else { return [] }
         return manager.perform(sel)?.takeUnretainedValue() as? [NSObject] ?? []
+    }
+
+    static func friendlyErrorDescription(domain: String, code: Int, fallback: String) -> String {
+        if domain == NSCocoaErrorDomain && code == 3072 {
+            return "随航会话被系统取消（\(domain)(\(code))：请确认已存在锚点/主显示器或未被对端主动断开）"
+        }
+        return "\(domain)(\(code)): \(fallback)"
+    }
+
+    private static func triggerRelayDeviceFetch() {
+        guard let deviceCls = NSClassFromString("SidecarDevice") as? NSObject.Type else { return }
+        let sel = Selector(("allDevicesByForcingFetchFromRelay:"))
+        guard let method = class_getClassMethod(deviceCls, sel) else { return }
+        let fn = unsafeBitCast(
+            method_getImplementation(method),
+            to: (@convention(c) (AnyClass, Selector, ObjCBool) -> Unmanaged<NSArray>?).self
+        )
+        _ = fn(deviceCls, sel, ObjCBool(true))
+    }
+
+    private static func isDisplayCapable(_ device: NSObject) -> Bool {
+        if isRealityDevice(device) { return false }
+        let sel = Selector(("offersAdditionalDisplay"))
+        guard device.responds(to: sel),
+              let method = class_getInstanceMethod(type(of: device), sel) else {
+            return true
+        }
+        let fn = unsafeBitCast(method_getImplementation(method), to: (@convention(c) (NSObject, Selector) -> ObjCBool).self)
+        return fn(device, sel).boolValue
     }
 
     private static func isRealityDevice(_ device: NSObject) -> Bool {

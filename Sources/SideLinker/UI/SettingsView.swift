@@ -77,16 +77,31 @@ struct SettingsView: View {
         Section {
             heroCard(
                 pane: .sidecar,
-                description: "Mac 无物理显示器时，自动通过 USB 有线连接 iPad 作为唯一显示屏，保留 iPhone 无线连续互通相机麦克风"
+                description: "Mac 无物理显示器时，待命零占位屏；检测到 iPad 有线接入后按需建立锚点屏并 1:1 镜像随航，保留 iPhone 无线连续互通相机麦克风"
             ) {
                 if let connectedDevice {
                     statusBadge(
                         connectedDevice.transport.label + "已连接",
                         color: connectedDevice.transport == .wired ? .green : .orange
                     )
+                } else if state.isHeadless {
+                    statusBadge("无物理屏待命", color: .blue)
                 } else {
                     statusBadge("未连接", color: .secondary)
                 }
+            }
+            if state.isHeadless && connectedDevice == nil {
+                let topologyText = state.hasSystemFallback
+                    ? "当前未连接物理显示器（系统无屏兜底屏运行中），插入支持数据的 USB-C 线后将自动拉起有线随航。"
+                    : "当前未连接物理显示器，插入支持数据的 USB-C 线后将自动拉起有线随航。"
+                Label(topologyText, systemImage: "display.trianglebadge.exclamationmark")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+            if case .physicalOnly = state.usbReadiness, connectedDevice == nil {
+                Label("已检测到 iPad USB 接入，但数据通道尚未就绪：请解锁 iPad 并点击「信任此电脑」，或确认使用支持数据传输的 USB-C 线。", systemImage: "cable.connector")
+                    .font(.callout)
+                    .foregroundStyle(.orange)
             }
             if connectedDevice?.transport == .wireless {
                 Label("当前正在使用无线随航，系统限制其与 iPhone 无线连续互通相机互斥；改插数据线并选择「仅限有线」即可同时使用。", systemImage: "exclamationmark.triangle.fill")
@@ -382,7 +397,7 @@ struct SettingsView: View {
                 .frame(width: 36, height: 36)
             VStack(alignment: .leading, spacing: 1) {
                 Text("SideLinker").font(.headline)
-                Text("版本 \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "3.0.0")")
+                Text("版本 \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "3.3.0")")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

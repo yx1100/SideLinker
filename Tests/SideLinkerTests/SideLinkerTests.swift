@@ -365,6 +365,7 @@ struct SideLinkerTests {
         #expect(!controller.isPortableActive)
         #expect(!controller.isUSBMonitorRunning)
         #expect(!controller.isConnecting)
+        #expect(!controller.hasAnchorDummy)
         #expect(controller.phase == .idle)
     }
 
@@ -473,5 +474,92 @@ struct SideLinkerTests {
         #expect(SidecarService.evaluateInterfaceActive(mediaResult: 1, flags: 0))
         #expect(SidecarService.evaluateInterfaceActive(mediaResult: -1, flags: upRunningFlags))
         #expect(!SidecarService.evaluateInterfaceActive(mediaResult: -1, flags: IFF_UP))
+    }
+
+    @Test("显示器拓扑强分类：精准识别系统无屏兜底屏、随航屏、锚点屏与其他虚拟屏")
+    func displayTopologyClassificationAndHeadlessDetection() {
+        let fallback = DisplayClassificationInput(
+            id: 19,
+            vendor: DisplayManager.systemFallbackVendor,
+            model: DisplayManager.systemFallbackModel,
+            serial: 0,
+            isVirtualDevice: true,
+            localizedName: ""
+        )
+        let sidecar = DisplayClassificationInput(
+            id: 18,
+            vendor: DisplayManager.appleVendor,
+            model: DisplayManager.sidecarIPadModel,
+            serial: 0x18f6_14df,
+            isVirtualDevice: true,
+            localizedName: "Sidecar Display"
+        )
+        let anchor = DisplayClassificationInput(
+            id: 20,
+            vendor: 0x5344,
+            model: 2,
+            serial: 12345,
+            isVirtualDevice: true,
+            localizedName: "SideLinker 锚点屏"
+        )
+        let screenSharing = DisplayClassificationInput(
+            id: 14,
+            vendor: DisplayManager.appleVendor,
+            model: 0x1234,
+            serial: 0x6d76_7300,
+            isVirtualDevice: true,
+            localizedName: "Ferry Virtual Display"
+        )
+        let physical = DisplayClassificationInput(
+            id: 3,
+            vendor: 0x1ed4,
+            model: 0x0270,
+            serial: 1,
+            isVirtualDevice: false,
+            localizedName: "Studio Monitor"
+        )
+
+        #expect(DisplayManager.classify(fallback) == .systemHeadlessFallback)
+        #expect(DisplayManager.classify(sidecar) == .sidecar)
+        #expect(DisplayManager.classify(anchor, ownedVirtualIDs: [20]) == .ownedVirtual)
+        #expect(DisplayManager.classify(screenSharing) == .otherVirtual)
+        #expect(DisplayManager.classify(physical) == .physical)
+
+        // 仅系统无屏兜底屏在线 -> 必须判定为无物理屏
+        let headlessFallbackOnly = DisplayManager.topology(from: [fallback])
+        #expect(headlessFallbackOnly.isHeadless)
+        #expect(headlessFallbackOnly.hasSystemFallback)
+        #expect(headlessFallbackOnly.physical.isEmpty)
+        #expect(headlessFallbackOnly.systemFallback == [19])
+        #expect(PortableSidecarController.shouldOperateHeadless(topology: headlessFallbackOnly, debugForcePortable: false))
+
+        // 锚点屏 + 随航屏 -> 仍属于无物理屏便携态
+        let headlessConnected = DisplayManager.topology(from: [anchor, sidecar], ownedVirtualIDs: [20])
+        #expect(headlessConnected.isHeadless)
+        #expect(!headlessConnected.hasSystemFallback)
+        #expect(headlessConnected.ownedVirtual == [20])
+        #expect(headlessConnected.sidecar == [18])
+
+        // 物理屏接回 -> 退出无物理屏态
+        let desktopWithSidecar = DisplayManager.topology(from: [physical, sidecar])
+        #expect(!desktopWithSidecar.isHeadless)
+        #expect(desktopWithSidecar.physical == [3])
+        #expect(desktopWithSidecar.sidecar == [18])
+        #expect(!PortableSidecarController.shouldOperateHeadless(topology: desktopWithSidecar, debugForcePortable: false))
+        #expect(PortableSidecarController.shouldOperateHeadless(topology: desktopWithSidecar, debugForcePortable: true))
+    }
+
+    @Test("USB 三级就绪诊断与 3072 错误说明")
+    func usbReadinessClassificationAndFriendlyError() {
+        #expect(SidecarService.classifyUSBReadiness(attachedNames: [], anriActive: false, anpiActive: false) == .none)
+        #expect(SidecarService.classifyUSBReadiness(attachedNames: [], anriActive: false, anpiActive: true) == .none)
+        #expect(SidecarService.classifyUSBReadiness(attachedNames: ["iPad"], anriActive: false, anpiActive: false) == .physicalOnly(names: ["iPad"]))
+        #expect(SidecarService.classifyUSBReadiness(attachedNames: ["iPad"], anriActive: true, anpiActive: false) == .wiredLinkReady(names: ["iPad"]))
+        #expect(SidecarService.classifyUSBReadiness(attachedNames: ["iPad"], anriActive: false, anpiActive: true) == .wiredLinkReady(names: ["iPad"]))
+        #expect(SidecarService.classifyUSBReadiness(attachedNames: [], anriActive: true, anpiActive: false) == .wiredLinkReady(names: []))
+
+        let msg = SidecarService.friendlyErrorDescription(domain: NSCocoaErrorDomain, code: 3072, fallback: "cancelled")
+        #expect(msg.contains("3072"))
+        #expect(msg.contains("锚点"))
     }
 }

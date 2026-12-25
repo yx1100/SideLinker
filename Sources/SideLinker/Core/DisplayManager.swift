@@ -175,17 +175,131 @@ final class SavedLayoutStore: @unchecked Sendable {
     }
 }
 
+enum DisplayKind: Equatable, Sendable {
+    case physical
+    case systemHeadlessFallback
+    case sidecar
+    case ownedVirtual
+    case otherVirtual
+}
+
+struct DisplayClassificationInput: Equatable, Sendable {
+    let id: CGDirectDisplayID
+    let vendor: UInt32
+    let model: UInt32
+    let serial: UInt32
+    let isVirtualDevice: Bool?
+    let localizedName: String?
+}
+
+struct DisplayTopologySnapshot: Equatable, Sendable {
+    let physical: Set<CGDirectDisplayID>
+    let systemFallback: Set<CGDirectDisplayID>
+    let sidecar: Set<CGDirectDisplayID>
+    let ownedVirtual: Set<CGDirectDisplayID>
+    let otherVirtual: Set<CGDirectDisplayID>
+
+    var isHeadless: Bool { physical.isEmpty }
+    var hasSystemFallback: Bool { !systemFallback.isEmpty }
+}
+
 /// 显示器配置。enterSingleScreen、switchVirtualScreen、restore、mirror 会在后台队列轮询等待配置生效
 enum DisplayManager {
     static let sharedStore = SavedLayoutStore()
+
+    /// macOS WindowServer 无物理屏时自动生成的兜底虚拟屏标识（ASCII 'unkn' / 'virt'）
+    static let systemFallbackVendor: UInt32 = 0x756e_6b6e
+    static let systemFallbackModel: UInt32 = 0x7669_7274
+    /// Apple Sidecar iPad 虚拟屏标识（ASCII 'aapl' / 'iPad'）
+    static let appleVendor: UInt32 = 0x6161_706c
+    static let sidecarIPadModel: UInt32 = 0x6950_6164
+
+    private typealias DisplayInfoFn = @convention(c) (CGDirectDisplayID) -> Unmanaged<CFDictionary>?
+    private static let displayInfoFn: DisplayInfoFn? = {
+        guard let handle = dlopen("/System/Library/Frameworks/CoreDisplay.framework/CoreDisplay", RTLD_LAZY),
+              let sym = dlsym(handle, "CoreDisplay_DisplayCreateInfoDictionary") else {
+            return nil
+        }
+        return unsafeBitCast(sym, to: DisplayInfoFn.self)
+    }()
 
     static var hasSavedLayout: Bool { sharedStore.hasSavedLayout }
     static func online() -> [CGDirectDisplayID] { list(CGGetOnlineDisplayList) }
     static func active() -> [CGDirectDisplayID] { list(CGGetActiveDisplayList) }
 
+    static func displayInfoDictionary(of id: CGDirectDisplayID) -> [String: Any]? {
+        displayInfoFn?(id)?.takeRetainedValue() as? [String: Any]
+    }
+
+    static func classify(
+        _ input: DisplayClassificationInput,
+        ownedVirtualIDs: Set<CGDirectDisplayID> = []
+    ) -> DisplayKind {
+        if ownedVirtualIDs.contains(input.id) {
+            return .ownedVirtual
+        }
+        if input.vendor == systemFallbackVendor && input.model == systemFallbackModel && input.serial == 0 {
+            return .systemHeadlessFallback
+        }
+        if (input.vendor == appleVendor && input.model == sidecarIPadModel)
+            || (input.localizedName?.localizedCaseInsensitiveContains("Sidecar") == true) {
+            return .sidecar
+        }
+        if input.isVirtualDevice == true {
+            return .otherVirtual
+        }
+        return .physical
+    }
+
+    static func topology(
+        from inputs: [DisplayClassificationInput],
+        ownedVirtualIDs: Set<CGDirectDisplayID> = []
+    ) -> DisplayTopologySnapshot {
+        var physical: Set<CGDirectDisplayID> = []
+        var systemFallback: Set<CGDirectDisplayID> = []
+        var sidecar: Set<CGDirectDisplayID> = []
+        var ownedVirtual: Set<CGDirectDisplayID> = []
+        var otherVirtual: Set<CGDirectDisplayID> = []
+
+        for input in inputs {
+            switch classify(input, ownedVirtualIDs: ownedVirtualIDs) {
+            case .physical: physical.insert(input.id)
+            case .systemHeadlessFallback: systemFallback.insert(input.id)
+            case .sidecar: sidecar.insert(input.id)
+            case .ownedVirtual: ownedVirtual.insert(input.id)
+            case .otherVirtual: otherVirtual.insert(input.id)
+            }
+        }
+        return DisplayTopologySnapshot(
+            physical: physical,
+            systemFallback: systemFallback,
+            sidecar: sidecar,
+            ownedVirtual: ownedVirtual,
+            otherVirtual: otherVirtual
+        )
+    }
+
+    static func topology(ownedVirtualIDs: Set<CGDirectDisplayID> = []) -> DisplayTopologySnapshot {
+        let inputs = online().map { id -> DisplayClassificationInput in
+            let info = displayInfoDictionary(of: id)
+            let isVirtual = (info?["kCGDisplayIsVirtualDevice"] as? NSNumber)?.boolValue
+            let productNames = info?["DisplayProductName"] as? [String: String]
+            let productName = productNames?["en_US"] ?? productNames?.values.first { !$0.isEmpty }
+            return DisplayClassificationInput(
+                id: id,
+                vendor: CGDisplayVendorNumber(id),
+                model: CGDisplayModelNumber(id),
+                serial: CGDisplaySerialNumber(id),
+                isVirtualDevice: isVirtual,
+                localizedName: productName
+            )
+        }
+        return topology(from: inputs, ownedVirtualIDs: ownedVirtualIDs)
+    }
+
     @MainActor
     static func sidecarDisplayIDs() -> Set<CGDirectDisplayID> {
-        var result: Set<CGDirectDisplayID> = []
+        var result = topology().sidecar
         for screen in NSScreen.screens {
             if screen.localizedName.localizedCaseInsensitiveContains("Sidecar"),
                let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber {
@@ -319,15 +433,17 @@ enum DisplayManager {
         let oldID = oldDummy?.id
         wait(5) { active().contains(newDummy.id) }
         let preset = spec.asPreset()
-        configure(label: "对齐自适应占位屏") { config in
-            var status: CGError = .success
-            if let mode = preferredMode(of: newDummy.id, preset: preset) {
-                let err = CGConfigureDisplayWithDisplayMode(config, newDummy.id, mode, nil)
-                if err != .success { status = err }
+        // SkyLight 拒绝在同一事务内对同一块副屏同时设置独立分辨率模式与镜像关系（返回 1010），必须分两步提交
+        if let mode = preferredMode(of: newDummy.id, preset: preset) {
+            let currentMode = CGDisplayCopyDisplayMode(newDummy.id)
+            if currentMode?.ioDisplayModeID != mode.ioDisplayModeID {
+                configure(label: "设置自适应占位屏模式") { config in
+                    CGConfigureDisplayWithDisplayMode(config, newDummy.id, mode, nil)
+                }
             }
-            let mirrorErr = CGConfigureDisplayMirrorOfDisplay(config, newDummy.id, masterID)
-            if mirrorErr != .success { status = mirrorErr }
-            return status
+        }
+        configure(label: "镜像自适应占位屏") { config in
+            CGConfigureDisplayMirrorOfDisplay(config, newDummy.id, masterID)
         }
         if let oldID {
             oldDummy = nil

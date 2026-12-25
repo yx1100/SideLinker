@@ -327,12 +327,13 @@ final class VirtualSingleScreenController {
             disconnectSidecarForRemote()
         }
 
-        // 修复 Bug 3 & P0-2：先采集物理屏快照，彻底排除占位屏和随航虚拟屏 ID
+        // 修复 Bug 3 & P0-2：先采集物理屏快照，彻底排除占位屏、随航虚拟屏与 macOS 无屏兜底虚拟屏
         var excludedAll = excludedDummyIDs.union(sidecarIDs)
         if let existingID = remoteScreen?.id, existingScreen == nil {
             excludedAll.insert(existingID)
         }
-        let physicalIDs = DisplayManager.online().filter { !excludedAll.contains($0) }
+        let topology = DisplayManager.topology(ownedVirtualIDs: excludedAll)
+        let physicalIDs = topology.physical.sorted()
         let capturedRecords = DisplayManager.captureRecords(of: physicalIDs)
 
         let screen: VirtualScreen
