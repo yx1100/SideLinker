@@ -172,11 +172,28 @@ final class PortableSidecarController {
             let connected = snapshots.first(where: \.connected)
             DispatchQueue.main.async {
                 guard let self else { return }
+                let previousReadiness = self.usbReadiness
+                let previousDeviceIDs = Set(self.deviceSnapshots.map(\.id))
+                let newDeviceIDs = Set(snapshots.map(\.id))
+
                 self.isRefreshingSnapshots = false
                 self.usbReadiness = readiness
                 self.deviceSnapshots = snapshots
                 self.usbAttachedSnapshot = anyUSB
                 self.activeTransport = connected?.transport ?? .unknown
+
+                if self.isPortableSession,
+                   !self.manualDisconnect,
+                   connected == nil,
+                   Self.shouldClearBackoff(
+                       previousReadiness: previousReadiness,
+                       newReadiness: readiness,
+                       previousDeviceIDs: previousDeviceIDs,
+                       newDeviceIDs: newDeviceIDs
+                   ) {
+                    self.nextAttempt = .distantPast
+                }
+
                 self.onStateChanged()
                 completion?()
 
@@ -238,6 +255,22 @@ final class PortableSidecarController {
     /// 仅根据显示器拓扑与策略判断当前是否属于「无物理屏便携态」
     nonisolated static func shouldOperateHeadless(topology: DisplayTopologySnapshot, debugForcePortable: Bool) -> Bool {
         topology.isHeadless || debugForcePortable
+    }
+
+    /// USB 通道从未就绪跃迁为数据链路就绪，或有线状态下新发现随航设备时，立即打断退避等待
+    nonisolated static func shouldClearBackoff(
+        previousReadiness: SidecarUSBReadiness,
+        newReadiness: SidecarUSBReadiness,
+        previousDeviceIDs: Set<String>,
+        newDeviceIDs: Set<String>
+    ) -> Bool {
+        if !previousReadiness.isLinkReady && newReadiness.isLinkReady {
+            return true
+        }
+        if newReadiness.isAttached && !newDeviceIDs.subtracting(previousDeviceIDs).isEmpty {
+            return true
+        }
+        return false
     }
 
     func evaluate() {
@@ -631,11 +664,11 @@ final class PortableSidecarController {
         manualDisconnect = false
         loggedWaitingForUSB = false
         usbAttachedSnapshot = true
+        portableSince = Date()
         nextAttempt = .distantPast
         fastConnectRetriesRemaining = 3
         if !isPortableSession {
             isPortableSession = true
-            portableSince = Date()
             startPortableMonitors()
         }
         Log.write("检测到新 iPad 通过 USB 接入（\(productName)），准备快速建立有线随航")

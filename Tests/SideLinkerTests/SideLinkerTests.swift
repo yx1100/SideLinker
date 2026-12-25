@@ -561,5 +561,31 @@ struct SideLinkerTests {
         let msg = SidecarService.friendlyErrorDescription(domain: NSCocoaErrorDomain, code: 3072, fallback: "cancelled")
         #expect(msg.contains("3072"))
         #expect(msg.contains("锚点"))
+
+        // USB 链路就绪跃迁或有线状态下新发现设备时，应立即打断退避等待
+        #expect(PortableSidecarController.shouldClearBackoff(
+            previousReadiness: .physicalOnly(names: ["iPad"]),
+            newReadiness: .wiredLinkReady(names: ["iPad"]),
+            previousDeviceIDs: ["dev-1"],
+            newDeviceIDs: ["dev-1"]
+        ))
+        #expect(PortableSidecarController.shouldClearBackoff(
+            previousReadiness: .physicalOnly(names: ["iPad"]),
+            newReadiness: .physicalOnly(names: ["iPad"]),
+            previousDeviceIDs: [],
+            newDeviceIDs: ["dev-1"]
+        ))
+        #expect(!PortableSidecarController.shouldClearBackoff(
+            previousReadiness: .wiredLinkReady(names: ["iPad"]),
+            newReadiness: .wiredLinkReady(names: ["iPad"]),
+            previousDeviceIDs: ["dev-1"],
+            newDeviceIDs: ["dev-1"]
+        ))
+        #expect(!PortableSidecarController.shouldClearBackoff(
+            previousReadiness: .none,
+            newReadiness: .none,
+            previousDeviceIDs: [],
+            newDeviceIDs: ["dev-1"]
+        ))
     }
 }
