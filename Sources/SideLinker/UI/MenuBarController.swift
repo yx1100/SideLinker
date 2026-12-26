@@ -287,11 +287,11 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     }
 
     private func applyDevice(_ device: SidecarDeviceSnapshot, to item: NSMenuItem, locked: Bool) {
-        item.title = (device.connected ? "断开 " : "连接 ") + device.name
+        item.title = device.connected ? "断开 iPad" : "连接 iPad"
         item.isEnabled = !locked
         item.subtitle = device.connected
             ? device.transport.label
-            : (device.usbAvailable ? "USB 有线就绪" : "未检测到 USB")
+            : (device.usbAvailable ? "USB 有线就绪" : "未检测到USB有线连接")
         item.image = NSImage(
             systemSymbolName: device.connected ? "ipad.landscape.badge.play" : "ipad.landscape",
             accessibilityDescription: nil
