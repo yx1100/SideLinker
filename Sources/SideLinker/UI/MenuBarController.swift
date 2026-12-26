@@ -147,20 +147,13 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             let sidecarLocked = snapshot.remoteApplied || snapshot.remoteDesired
             for device in snapshot.sidecarDevices {
                 let item = NSMenuItem(
-                    title: (device.connected ? "断开 " : "连接 ") + device.name,
+                    title: "",
                     action: #selector(sidecarItemClicked(_:)),
                     keyEquivalent: ""
                 )
                 item.target = self
                 item.representedObject = device.id
-                item.isEnabled = !sidecarLocked
-                item.subtitle = device.connected
-                    ? device.transport.label
-                    : (device.usbAvailable ? "USB 有线就绪" : "未检测到 USB")
-                item.image = NSImage(
-                    systemSymbolName: device.connected ? "ipad.landscape.badge.play" : "ipad.landscape",
-                    accessibilityDescription: nil
-                )
+                applyDevice(device, to: item, locked: sidecarLocked)
                 menu.addItem(item)
             }
         }
@@ -282,9 +275,27 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             sizeMenuItem.isEnabled = !snapshot.remoteBusy
         }
         let sidecarLocked = snapshot.remoteApplied || snapshot.remoteDesired
-        for item in menu.items where item.representedObject is String {
-            item.isEnabled = !sidecarLocked
+        let devicesByID = Dictionary(uniqueKeysWithValues: snapshot.sidecarDevices.map { ($0.id, $0) })
+        for item in menu.items {
+            guard let id = item.representedObject as? String else { continue }
+            if let device = devicesByID[id] {
+                applyDevice(device, to: item, locked: sidecarLocked)
+            } else {
+                item.isEnabled = !sidecarLocked
+            }
         }
+    }
+
+    private func applyDevice(_ device: SidecarDeviceSnapshot, to item: NSMenuItem, locked: Bool) {
+        item.title = (device.connected ? "断开 " : "连接 ") + device.name
+        item.isEnabled = !locked
+        item.subtitle = device.connected
+            ? device.transport.label
+            : (device.usbAvailable ? "USB 有线就绪" : "未检测到 USB")
+        item.image = NSImage(
+            systemSymbolName: device.connected ? "ipad.landscape.badge.play" : "ipad.landscape",
+            accessibilityDescription: nil
+        )
     }
 
     private func infoItem(_ title: String, detail: String = "", symbol: String? = nil) -> NSMenuItem {

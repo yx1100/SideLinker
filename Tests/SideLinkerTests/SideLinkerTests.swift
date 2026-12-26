@@ -463,11 +463,73 @@ struct SideLinkerTests {
         #expect(USBiPadMonitor.parseVendorID(Data([0x05])) == nil)
         #expect(USBiPadMonitor.parseVendorID("05ac") == nil)
 
-        #expect(USBiPadMonitor.isAppleiPadPort(connectionActive: true, vendorID: 0x05ac, mfgString: "iPad"))
-        #expect(!USBiPadMonitor.isAppleiPadPort(connectionActive: false, vendorID: 0x05ac, mfgString: "iPad"))
-        #expect(!USBiPadMonitor.isAppleiPadPort(connectionActive: true, vendorID: 0x05ac, mfgString: "iPhone"))
-        #expect(!USBiPadMonitor.isAppleiPadPort(connectionActive: true, vendorID: 0x1a40, mfgString: "iPad"))
-        #expect(!USBiPadMonitor.isAppleiPadPort(connectionActive: true, vendorID: 0x05ac, mfgString: nil))
+        #expect(USBiPadMonitor.isAppleiPadPort(
+            connectionActive: true,
+            vendorID: 0x05ac,
+            mfgString: "iPad",
+            transportsActive: ["CC", "USB2"],
+            displayPortPinAssignment: false,
+            usbConnectString: "Host"
+        ))
+        #expect(!USBiPadMonitor.isAppleiPadPort(
+            connectionActive: false,
+            vendorID: 0x05ac,
+            mfgString: "iPad",
+            transportsActive: ["CC", "USB2"],
+            displayPortPinAssignment: false,
+            usbConnectString: "Host"
+        ))
+        // 排除 AppleHPM 拔线后残留在纯 CC 线缆上的旧 SOP 缓存
+        #expect(!USBiPadMonitor.isAppleiPadPort(
+            connectionActive: true,
+            vendorID: 0x05ac,
+            mfgString: "iPad",
+            transportsActive: ["CC"],
+            displayPortPinAssignment: false,
+            usbConnectString: "None"
+        ))
+        // 排除 AppleHPM 拔线后残留在 USB-C DisplayPort 显示器上的旧 SOP 缓存
+        #expect(!USBiPadMonitor.isAppleiPadPort(
+            connectionActive: true,
+            vendorID: 0x05ac,
+            mfgString: "iPad",
+            transportsActive: ["CC", "USB2", "DisplayPort"],
+            displayPortPinAssignment: true,
+            usbConnectString: "Device"
+        ))
+        // Mac 为 Host 时 peer 为 Device，应由 IOUSBHostDevice 权威判定而非 IOPort
+        #expect(!USBiPadMonitor.isAppleiPadPort(
+            connectionActive: true,
+            vendorID: 0x05ac,
+            mfgString: "iPad",
+            transportsActive: ["CC", "USB2"],
+            displayPortPinAssignment: false,
+            usbConnectString: "Device"
+        ))
+        #expect(!USBiPadMonitor.isAppleiPadPort(
+            connectionActive: true,
+            vendorID: 0x05ac,
+            mfgString: "iPhone",
+            transportsActive: ["CC", "USB2"],
+            displayPortPinAssignment: false,
+            usbConnectString: "Host"
+        ))
+        #expect(!USBiPadMonitor.isAppleiPadPort(
+            connectionActive: true,
+            vendorID: 0x1a40,
+            mfgString: "iPad",
+            transportsActive: ["CC", "USB2"],
+            displayPortPinAssignment: false,
+            usbConnectString: "Host"
+        ))
+        #expect(!USBiPadMonitor.isAppleiPadPort(
+            connectionActive: true,
+            vendorID: 0x05ac,
+            mfgString: nil,
+            transportsActive: ["CC", "USB2"],
+            displayPortPinAssignment: false,
+            usbConnectString: "Host"
+        ))
 
         let upRunningFlags = IFF_UP | IFF_RUNNING
         #expect(!SidecarService.evaluateInterfaceActive(mediaResult: 0, flags: upRunningFlags))

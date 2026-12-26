@@ -36,10 +36,28 @@ final class USBiPadMonitor {
         return nil
     }
 
-    /// 判断 USB-C 端口（IOPort）当前是否连接着 Apple iPad（覆盖 iPad 当 Host、Mac 当 Device 的反向角色）
-    static func isAppleiPadPort(connectionActive: Bool?, vendorID: Int?, mfgString: String?) -> Bool {
+    /// 判断 USB-C 端口（IOPort）当前是否处于「iPad 为 Host、Mac 为 Device」的反向角色连接；
+    /// 排除 AppleHPM 在拔掉 iPad 后残留在 DisplayPort 显示器或纯 CC 线缆上的旧 SOPVID/SOPMfgString 缓存
+    static func isAppleiPadPort(
+        connectionActive: Bool?,
+        vendorID: Int?,
+        mfgString: String?,
+        transportsActive: [String]?,
+        displayPortPinAssignment: Bool?,
+        usbConnectString: String?
+    ) -> Bool {
         guard connectionActive == true else { return false }
-        return isAppleiPadDevice(vendorID: vendorID, productName: mfgString)
+        guard isAppleiPadDevice(vendorID: vendorID, productName: mfgString) else { return false }
+        if displayPortPinAssignment == true { return false }
+        guard let transports = transportsActive,
+              !transports.contains(where: { $0.localizedCaseInsensitiveContains("DisplayPort") }),
+              transports.contains(where: { $0 == "USB2" || $0 == "USB3" }) else {
+            return false
+        }
+        guard usbConnectString?.caseInsensitiveCompare("Host") == .orderedSame else {
+            return false
+        }
+        return true
     }
 
     private static func property(_ key: String, from service: io_registry_entry_t) -> Any? {
@@ -57,7 +75,18 @@ final class USBiPadMonitor {
         let active = (property("ConnectionActive", from: service) as? NSNumber)?.boolValue
         let vendor = parseVendorID(property("SOPVID", from: service))
         let mfg = property("SOPMfgString", from: service) as? String
-        return isAppleiPadPort(connectionActive: active, vendorID: vendor, mfgString: mfg) ? mfg : nil
+        let transports = property("TransportsActive", from: service) as? [String]
+        let displayPort = (property("DisplayPortPinAssignment", from: service) as? NSNumber)?.boolValue
+        let usbConnect = property("IOAccessoryUSBConnectString", from: service) as? String
+        let matched = isAppleiPadPort(
+            connectionActive: active,
+            vendorID: vendor,
+            mfgString: mfg,
+            transportsActive: transports,
+            displayPortPinAssignment: displayPort,
+            usbConnectString: usbConnect
+        )
+        return matched ? mfg : nil
     }
 
     private static func collectMatchingNames(className: String, reader: (io_service_t) -> String?) -> [String] {
