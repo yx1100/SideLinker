@@ -36,7 +36,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             exit(0)
         }
 
-        Log.write("启动 v\(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "3.2.0")")
+        Log.write("启动 v\(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "3.3.0")")
         LoginItem.migrate()
         LoginItem.syncExecutablePathIfNeeded()
         HangGuard.start()
@@ -212,6 +212,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         sidecarDevices: [],
                         activeTransport: .unknown,
                         portablePhase: .idle,
+                        isHeadless: false,
+                        usbReadiness: .none,
                         disconnecting: false,
                         attemptFailures: 0,
                         remoteDesired: false,
@@ -228,6 +230,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     sidecarDevices: self.portableController.deviceSnapshots,
                     activeTransport: self.portableController.activeTransport,
                     portablePhase: self.portableController.phase,
+                    isHeadless: self.portableController.isHeadless,
+                    usbReadiness: self.portableController.usbReadiness,
                     disconnecting: self.portableController.disconnecting,
                     attemptFailures: self.portableController.lastAttempt?.failures ?? 0,
                     remoteDesired: self.remoteController.desiredEnabled,
@@ -321,6 +325,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         assignIfChanged(\.sidecarBusy, portableController.isConnecting || remoteController.isApplied || remoteController.desiredEnabled)
         assignIfChanged(\.sidecarAttempt, portableController.lastAttempt)
         assignIfChanged(\.activeTransport, portableController.activeTransport)
+        assignIfChanged(\.isHeadless, portableController.isHeadless)
+        assignIfChanged(\.hasSystemFallback, portableController.hasSystemFallback)
+        assignIfChanged(\.usbReadiness, portableController.usbReadiness)
 
         assignIfChanged(\.remoteActive, remoteController.desiredEnabled)
         assignIfChanged(\.activePreset, remoteController.activePreset)

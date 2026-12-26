@@ -20,6 +20,9 @@ final class AppState {
     var sidecarBusy = false
     var sidecarAttempt: SidecarAttempt?
     var activeTransport: SidecarTransport = .unknown
+    var isHeadless = false
+    var hasSystemFallback = false
+    var usbReadiness: SidecarUSBReadiness = .none
 
     var remoteActive = false
     var activePreset: DisplayPreset?

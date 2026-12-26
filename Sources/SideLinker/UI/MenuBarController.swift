@@ -5,6 +5,8 @@ struct MenuBarSnapshot {
     let sidecarDevices: [SidecarDeviceSnapshot]
     let activeTransport: SidecarTransport
     let portablePhase: PortableSidecarController.Phase
+    let isHeadless: Bool
+    let usbReadiness: SidecarUSBReadiness
     let disconnecting: Bool
     let attemptFailures: Int
     let remoteDesired: Bool
@@ -101,12 +103,17 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         }
         switch snapshot.portablePhase {
         case .waitingForUSB:
-            return ("等待 USB 有线连接 iPad", "已开启「仅限有线」保护 iPhone 无线麦", "cable.connector")
-        case .waitingForDummy, .waitingForRetry:
-            let detail = snapshot.attemptFailures > 0 ? "已连续失败 \(snapshot.attemptFailures) 次，将自动重试" : ""
+            if case .physicalOnly = snapshot.usbReadiness {
+                return ("已检测到 iPad USB，等待数据通道就绪", "请解锁 iPad 并信任此电脑，或检查数据线", "cable.connector")
+            }
+            return ("无物理屏待命 · 等待 USB 连接 iPad", "已开启「仅限有线」保护 iPhone 无线麦", "cable.connector")
+        case .preparingAnchor:
+            return ("正在准备有线随航锚点屏", "即将自动连接 iPad", "ipad.and.arrow.forward")
+        case .waitingForRetry:
+            let detail = snapshot.attemptFailures > 0 ? "已连续失败 \(snapshot.attemptFailures) 次，将自动重试" : "正在建立有线随航"
             return ("正在等待 iPad", detail, "ipad.and.arrow.forward")
         case .idle:
-            return ("未建立连接", "", nil)
+            return (snapshot.isHeadless ? "无物理屏 · 已暂停自动连接" : "未建立连接", "", nil)
         case .connected:
             return ("随航已连接", "", "ipad.landscape.badge.play")
         }
@@ -140,20 +147,13 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             let sidecarLocked = snapshot.remoteApplied || snapshot.remoteDesired
             for device in snapshot.sidecarDevices {
                 let item = NSMenuItem(
-                    title: (device.connected ? "断开 " : "连接 ") + device.name,
+                    title: "",
                     action: #selector(sidecarItemClicked(_:)),
                     keyEquivalent: ""
                 )
                 item.target = self
                 item.representedObject = device.id
-                item.isEnabled = !sidecarLocked
-                item.subtitle = device.connected
-                    ? device.transport.label
-                    : (device.usbAvailable ? "USB 有线就绪" : "未检测到 USB")
-                item.image = NSImage(
-                    systemSymbolName: device.connected ? "ipad.landscape.badge.play" : "ipad.landscape",
-                    accessibilityDescription: nil
-                )
+                applyDevice(device, to: item, locked: sidecarLocked)
                 menu.addItem(item)
             }
         }
@@ -275,9 +275,27 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             sizeMenuItem.isEnabled = !snapshot.remoteBusy
         }
         let sidecarLocked = snapshot.remoteApplied || snapshot.remoteDesired
-        for item in menu.items where item.representedObject is String {
-            item.isEnabled = !sidecarLocked
+        let devicesByID = Dictionary(uniqueKeysWithValues: snapshot.sidecarDevices.map { ($0.id, $0) })
+        for item in menu.items {
+            guard let id = item.representedObject as? String else { continue }
+            if let device = devicesByID[id] {
+                applyDevice(device, to: item, locked: sidecarLocked)
+            } else {
+                item.isEnabled = !sidecarLocked
+            }
         }
+    }
+
+    private func applyDevice(_ device: SidecarDeviceSnapshot, to item: NSMenuItem, locked: Bool) {
+        item.title = (device.connected ? "断开 " : "连接 ") + device.name
+        item.isEnabled = !locked
+        item.subtitle = device.connected
+            ? device.transport.label
+            : (device.usbAvailable ? "USB 有线就绪" : "未检测到 USB")
+        item.image = NSImage(
+            systemSymbolName: device.connected ? "ipad.landscape.badge.play" : "ipad.landscape",
+            accessibilityDescription: nil
+        )
     }
 
     private func infoItem(_ title: String, detail: String = "", symbol: String? = nil) -> NSMenuItem {

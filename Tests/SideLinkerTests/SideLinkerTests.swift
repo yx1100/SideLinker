@@ -365,6 +365,7 @@ struct SideLinkerTests {
         #expect(!controller.isPortableActive)
         #expect(!controller.isUSBMonitorRunning)
         #expect(!controller.isConnecting)
+        #expect(!controller.hasAnchorDummy)
         #expect(controller.phase == .idle)
     }
 
@@ -453,5 +454,200 @@ struct SideLinkerTests {
         var rustDeskParser = RustDeskLogParser()
         let events = rustDeskParser.append(Data("[INFO] New peer connection from 10.0.0.2\n[INFO] close_session 123\n".utf8))
         #expect(events == [.connected, .disconnected])
+    }
+
+    @Test("USB-C 反向角色 IOPort 检测与真实网卡媒体活跃状态判定")
+    func dualRolePortAndInterfaceMediaActive() {
+        #expect(USBiPadMonitor.parseVendorID(Data([0x05, 0xac])) == 0x05ac)
+        #expect(USBiPadMonitor.parseVendorID(NSNumber(value: 0x05ac)) == 0x05ac)
+        #expect(USBiPadMonitor.parseVendorID(Data([0x05])) == nil)
+        #expect(USBiPadMonitor.parseVendorID("05ac") == nil)
+
+        #expect(USBiPadMonitor.isAppleiPadPort(
+            connectionActive: true,
+            vendorID: 0x05ac,
+            mfgString: "iPad",
+            transportsActive: ["CC", "USB2"],
+            displayPortPinAssignment: false,
+            usbConnectString: "Host"
+        ))
+        #expect(!USBiPadMonitor.isAppleiPadPort(
+            connectionActive: false,
+            vendorID: 0x05ac,
+            mfgString: "iPad",
+            transportsActive: ["CC", "USB2"],
+            displayPortPinAssignment: false,
+            usbConnectString: "Host"
+        ))
+        // 排除 AppleHPM 拔线后残留在纯 CC 线缆上的旧 SOP 缓存
+        #expect(!USBiPadMonitor.isAppleiPadPort(
+            connectionActive: true,
+            vendorID: 0x05ac,
+            mfgString: "iPad",
+            transportsActive: ["CC"],
+            displayPortPinAssignment: false,
+            usbConnectString: "None"
+        ))
+        // 排除 AppleHPM 拔线后残留在 USB-C DisplayPort 显示器上的旧 SOP 缓存
+        #expect(!USBiPadMonitor.isAppleiPadPort(
+            connectionActive: true,
+            vendorID: 0x05ac,
+            mfgString: "iPad",
+            transportsActive: ["CC", "USB2", "DisplayPort"],
+            displayPortPinAssignment: true,
+            usbConnectString: "Device"
+        ))
+        // Mac 为 Host 时 peer 为 Device，应由 IOUSBHostDevice 权威判定而非 IOPort
+        #expect(!USBiPadMonitor.isAppleiPadPort(
+            connectionActive: true,
+            vendorID: 0x05ac,
+            mfgString: "iPad",
+            transportsActive: ["CC", "USB2"],
+            displayPortPinAssignment: false,
+            usbConnectString: "Device"
+        ))
+        #expect(!USBiPadMonitor.isAppleiPadPort(
+            connectionActive: true,
+            vendorID: 0x05ac,
+            mfgString: "iPhone",
+            transportsActive: ["CC", "USB2"],
+            displayPortPinAssignment: false,
+            usbConnectString: "Host"
+        ))
+        #expect(!USBiPadMonitor.isAppleiPadPort(
+            connectionActive: true,
+            vendorID: 0x1a40,
+            mfgString: "iPad",
+            transportsActive: ["CC", "USB2"],
+            displayPortPinAssignment: false,
+            usbConnectString: "Host"
+        ))
+        #expect(!USBiPadMonitor.isAppleiPadPort(
+            connectionActive: true,
+            vendorID: 0x05ac,
+            mfgString: nil,
+            transportsActive: ["CC", "USB2"],
+            displayPortPinAssignment: false,
+            usbConnectString: "Host"
+        ))
+
+        let upRunningFlags = IFF_UP | IFF_RUNNING
+        #expect(!SidecarService.evaluateInterfaceActive(mediaResult: 0, flags: upRunningFlags))
+        #expect(SidecarService.evaluateInterfaceActive(mediaResult: 1, flags: 0))
+        #expect(SidecarService.evaluateInterfaceActive(mediaResult: -1, flags: upRunningFlags))
+        #expect(!SidecarService.evaluateInterfaceActive(mediaResult: -1, flags: IFF_UP))
+    }
+
+    @Test("显示器拓扑强分类：精准识别系统无屏兜底屏、随航屏、锚点屏与其他虚拟屏")
+    func displayTopologyClassificationAndHeadlessDetection() {
+        let fallback = DisplayClassificationInput(
+            id: 19,
+            vendor: DisplayManager.systemFallbackVendor,
+            model: DisplayManager.systemFallbackModel,
+            serial: 0,
+            isVirtualDevice: true,
+            localizedName: ""
+        )
+        let sidecar = DisplayClassificationInput(
+            id: 18,
+            vendor: DisplayManager.appleVendor,
+            model: DisplayManager.sidecarIPadModel,
+            serial: 0x18f6_14df,
+            isVirtualDevice: true,
+            localizedName: "Sidecar Display"
+        )
+        let anchor = DisplayClassificationInput(
+            id: 20,
+            vendor: 0x5344,
+            model: 2,
+            serial: 12345,
+            isVirtualDevice: true,
+            localizedName: "SideLinker 锚点屏"
+        )
+        let screenSharing = DisplayClassificationInput(
+            id: 14,
+            vendor: DisplayManager.appleVendor,
+            model: 0x1234,
+            serial: 0x6d76_7300,
+            isVirtualDevice: true,
+            localizedName: "Ferry Virtual Display"
+        )
+        let physical = DisplayClassificationInput(
+            id: 3,
+            vendor: 0x1ed4,
+            model: 0x0270,
+            serial: 1,
+            isVirtualDevice: false,
+            localizedName: "Studio Monitor"
+        )
+
+        #expect(DisplayManager.classify(fallback) == .systemHeadlessFallback)
+        #expect(DisplayManager.classify(sidecar) == .sidecar)
+        #expect(DisplayManager.classify(anchor, ownedVirtualIDs: [20]) == .ownedVirtual)
+        #expect(DisplayManager.classify(screenSharing) == .otherVirtual)
+        #expect(DisplayManager.classify(physical) == .physical)
+
+        // 仅系统无屏兜底屏在线 -> 必须判定为无物理屏
+        let headlessFallbackOnly = DisplayManager.topology(from: [fallback])
+        #expect(headlessFallbackOnly.isHeadless)
+        #expect(headlessFallbackOnly.hasSystemFallback)
+        #expect(headlessFallbackOnly.physical.isEmpty)
+        #expect(headlessFallbackOnly.systemFallback == [19])
+        #expect(PortableSidecarController.shouldOperateHeadless(topology: headlessFallbackOnly, debugForcePortable: false))
+
+        // 锚点屏 + 随航屏 -> 仍属于无物理屏便携态
+        let headlessConnected = DisplayManager.topology(from: [anchor, sidecar], ownedVirtualIDs: [20])
+        #expect(headlessConnected.isHeadless)
+        #expect(!headlessConnected.hasSystemFallback)
+        #expect(headlessConnected.ownedVirtual == [20])
+        #expect(headlessConnected.sidecar == [18])
+
+        // 物理屏接回 -> 退出无物理屏态
+        let desktopWithSidecar = DisplayManager.topology(from: [physical, sidecar])
+        #expect(!desktopWithSidecar.isHeadless)
+        #expect(desktopWithSidecar.physical == [3])
+        #expect(desktopWithSidecar.sidecar == [18])
+        #expect(!PortableSidecarController.shouldOperateHeadless(topology: desktopWithSidecar, debugForcePortable: false))
+        #expect(PortableSidecarController.shouldOperateHeadless(topology: desktopWithSidecar, debugForcePortable: true))
+    }
+
+    @Test("USB 三级就绪诊断与 3072 错误说明")
+    func usbReadinessClassificationAndFriendlyError() {
+        #expect(SidecarService.classifyUSBReadiness(attachedNames: [], anriActive: false, anpiActive: false) == .none)
+        #expect(SidecarService.classifyUSBReadiness(attachedNames: [], anriActive: false, anpiActive: true) == .none)
+        #expect(SidecarService.classifyUSBReadiness(attachedNames: ["iPad"], anriActive: false, anpiActive: false) == .physicalOnly(names: ["iPad"]))
+        #expect(SidecarService.classifyUSBReadiness(attachedNames: ["iPad"], anriActive: true, anpiActive: false) == .wiredLinkReady(names: ["iPad"]))
+        #expect(SidecarService.classifyUSBReadiness(attachedNames: ["iPad"], anriActive: false, anpiActive: true) == .wiredLinkReady(names: ["iPad"]))
+        #expect(SidecarService.classifyUSBReadiness(attachedNames: [], anriActive: true, anpiActive: false) == .wiredLinkReady(names: []))
+
+        let msg = SidecarService.friendlyErrorDescription(domain: NSCocoaErrorDomain, code: 3072, fallback: "cancelled")
+        #expect(msg.contains("3072"))
+        #expect(msg.contains("锚点"))
+
+        // USB 链路就绪跃迁或有线状态下新发现设备时，应立即打断退避等待
+        #expect(PortableSidecarController.shouldClearBackoff(
+            previousReadiness: .physicalOnly(names: ["iPad"]),
+            newReadiness: .wiredLinkReady(names: ["iPad"]),
+            previousDeviceIDs: ["dev-1"],
+            newDeviceIDs: ["dev-1"]
+        ))
+        #expect(PortableSidecarController.shouldClearBackoff(
+            previousReadiness: .physicalOnly(names: ["iPad"]),
+            newReadiness: .physicalOnly(names: ["iPad"]),
+            previousDeviceIDs: [],
+            newDeviceIDs: ["dev-1"]
+        ))
+        #expect(!PortableSidecarController.shouldClearBackoff(
+            previousReadiness: .wiredLinkReady(names: ["iPad"]),
+            newReadiness: .wiredLinkReady(names: ["iPad"]),
+            previousDeviceIDs: ["dev-1"],
+            newDeviceIDs: ["dev-1"]
+        ))
+        #expect(!PortableSidecarController.shouldClearBackoff(
+            previousReadiness: .none,
+            newReadiness: .none,
+            previousDeviceIDs: [],
+            newDeviceIDs: ["dev-1"]
+        ))
     }
 }
